@@ -48,6 +48,7 @@ impl McpTestHarness {
             media_retention_days: 0,
             session_rate_limit_per_minute: 60,
             whatsapp_announce_online: true,
+            calls_enabled: false,
             sqlite: SqliteConfig {
                 relay_database_path: root.join("relay.db"),
                 whatsapp_database_path: root.join("wa.db"),

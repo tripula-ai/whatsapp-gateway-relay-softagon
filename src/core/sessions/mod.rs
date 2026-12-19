@@ -8,10 +8,11 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
+use crate::core::calls::CallManager;
 use crate::core::events::EventBus;
 use crate::core::queue::{QueueError, TranscriptionQueue};
 use crate::engines::whatsapp::{
-    EngineError, EngineEvent, MediaKind, QrPayload, SendMediaParams, SendTextParams,
+    CallEndReason, EngineError, EngineEvent, MediaKind, QrPayload, SendMediaParams, SendTextParams,
     SessionConnectionState, WhatsAppEngine,
 };
 use crate::storage::database::media::NewMediaObject;
@@ -93,6 +94,7 @@ pub struct SessionManager {
     seen_connected: Mutex<std::collections::HashSet<String>>,
     contact_sync_scheduled: Arc<Mutex<std::collections::HashSet<String>>>,
     reconnect_count: std::sync::atomic::AtomicU64,
+    calls: Arc<CallManager>,
 }
 
 impl SessionManager {
@@ -106,6 +108,7 @@ impl SessionManager {
     ) -> (Arc<Self>, mpsc::Receiver<EngineEvent>) {
         let (event_tx, event_rx) = mpsc::channel(512);
         let rate_limiter = RateLimiter::new(config.session_rate_limit_per_minute);
+        let calls = CallManager::new(engine.clone(), events.clone(), config.calls_enabled);
         let manager = Arc::new(Self {
             db,
             media,
@@ -121,8 +124,21 @@ impl SessionManager {
             seen_connected: Mutex::new(std::collections::HashSet::new()),
             contact_sync_scheduled: Arc::new(Mutex::new(std::collections::HashSet::new())),
             reconnect_count: std::sync::atomic::AtomicU64::new(0),
+            calls,
         });
         (manager, event_rx)
+    }
+
+    /// Incoming voice calls on this relay's sessions.
+    pub fn calls(&self) -> &Arc<CallManager> {
+        &self.calls
+    }
+
+    /// End the session's calls before it stops, so they report `session_closed`.
+    async fn close_calls(&self, session_id: &str) {
+        self.calls
+            .end_all_for_session(session_id, CallEndReason::SessionClosed)
+            .await;
     }
 
     pub fn reconnect_count(&self) -> u64 {
@@ -286,6 +302,7 @@ impl SessionManager {
             || live_status == SessionConnectionState::LoggedOut.as_str()
             || (live_status == SessionConnectionState::Error.as_str() && rec.jid.is_none());
         if needs_start {
+            self.close_calls(session_id).await;
             let _ = self.engine.stop_session(session_id).await;
             if should_wipe {
                 let _ = self.engine.delete_session_data(session_id).await;
@@ -360,6 +377,7 @@ impl SessionManager {
         let should_wipe = rec.status == SessionConnectionState::LoggedOut.as_str()
             || live_status == SessionConnectionState::LoggedOut.as_str()
             || (live_status == SessionConnectionState::Error.as_str() && rec.jid.is_none());
+        self.close_calls(session_id).await;
         let _ = self.engine.stop_session(session_id).await;
         if should_wipe {
             // Clear revoked or partially-paired WhatsApp credentials so re-pairing generates fresh keys
@@ -390,6 +408,7 @@ impl SessionManager {
                 "disconnect/logout the session before deleting it".into(),
             ));
         }
+        self.close_calls(session_id).await;
         let _ = self.engine.stop_session(session_id).await;
         let _ = self.engine.delete_session_data(session_id).await;
         self.qr_cache.write().await.remove(session_id);
@@ -399,6 +418,7 @@ impl SessionManager {
 
     pub async fn logout_session(&self, session_id: &str) -> Result<(), SessionError> {
         let _ = self.get_session(session_id).await?;
+        self.close_calls(session_id).await;
         let _ = self.engine.logout_session(session_id).await;
         self.qr_cache.write().await.remove(session_id);
         self.db
@@ -1300,6 +1320,18 @@ impl SessionManager {
 
     async fn handle_engine_event(&self, event: EngineEvent) {
         match event {
+            EngineEvent::CallIncoming { session_id, call } => {
+                self.calls.on_incoming(&session_id, call).await;
+            }
+            EngineEvent::CallEnded {
+                session_id,
+                call_id,
+                reason,
+            } => {
+                self.calls
+                    .on_engine_ended(&session_id, &call_id, reason)
+                    .await;
+            }
             EngineEvent::QrUpdated { session_id, qr } => {
                 self.qr_cache.write().await.insert(session_id, qr);
             }
@@ -1349,6 +1381,7 @@ impl SessionManager {
                 if status == SessionConnectionState::LoggedOut
                     || status == SessionConnectionState::Disconnected
                 {
+                    self.close_calls(&session_id).await;
                     let _ = self
                         .events
                         .publish(

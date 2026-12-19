@@ -18,10 +18,11 @@ use whatsapp_rust::wacore::store::device::DevicePropsOverride;
 use whatsapp_rust::wacore::types::events::Event;
 use whatsapp_rust::wacore_binary::JidExt;
 
+use super::whatsapp_rust_calls::SessionCalls;
 use super::{
-    EngineError, EngineEvent, InboundMedia, InboundMessage, MediaKind, PairCodePayload, QrPayload,
-    SendMediaParams, SendResult, SendTextParams, SessionConnectionState, WhatsAppEngine,
-    format_pair_code,
+    CallAudioPorts, EngineError, EngineEvent, InboundMedia, InboundMessage, MediaKind,
+    PairCodePayload, QrPayload, SendMediaParams, SendResult, SendTextParams,
+    SessionConnectionState, WhatsAppEngine, format_pair_code,
 };
 
 #[derive(Clone)]
@@ -37,6 +38,7 @@ struct ActiveSession {
     pair_code: Arc<RwLock<Option<CachedPairCode>>>,
     finished: Arc<AtomicBool>,
     done_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    calls: SessionCalls,
 }
 
 impl ActiveSession {
@@ -56,6 +58,7 @@ pub struct WhatsAppRustEngine {
     base_db_path: PathBuf,
     sessions: Arc<RwLock<HashMap<String, ActiveSession>>>,
     announce_online: bool,
+    calls_enabled: bool,
 }
 
 impl WhatsAppRustEngine {
@@ -64,7 +67,15 @@ impl WhatsAppRustEngine {
             base_db_path,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             announce_online: true,
+            calls_enabled: false,
         }
+    }
+
+    /// Whether incoming voice calls are surfaced (`CALLS_ENABLED`). Off: calls are ignored
+    /// and the phone rings as usual.
+    pub fn with_calls_enabled(mut self, calls_enabled: bool) -> Self {
+        self.calls_enabled = calls_enabled;
+        self
     }
 
     /// Whether the client announces the account as `available` on connect.
@@ -117,6 +128,17 @@ impl WhatsAppRustEngine {
             return Err(EngineError::NotConnected(session_id.to_string()));
         }
         Ok(active.client.clone())
+    }
+
+    async fn session_calls(
+        &self,
+        session_id: &str,
+    ) -> Result<(Arc<whatsapp_rust::Client>, SessionCalls), EngineError> {
+        let guard = self.sessions.read().await;
+        let Some(active) = guard.get(session_id) else {
+            return Err(EngineError::SessionNotFound(session_id.to_string()));
+        };
+        Ok((active.client.clone(), active.calls.clone()))
     }
 }
 
@@ -246,6 +268,8 @@ impl WhatsAppEngine for WhatsAppRustEngine {
         let status_ev = status_cell.clone();
         let qr_ev = qr_cell.clone();
         let pair_code_ev = pair_code_cell.clone();
+        let calls = SessionCalls::new(self.calls_enabled, session_id, event_tx.clone());
+        let calls_ev = calls.clone();
 
         let bot = Bot::builder()
             .with_backend(store)
@@ -261,7 +285,11 @@ impl WhatsAppEngine for WhatsAppRustEngine {
                 let status = status_ev.clone();
                 let qr = qr_ev.clone();
                 let pair_code = pair_code_ev.clone();
+                let calls = calls_ev.clone();
                 async move {
+                    if calls.handle_event(event.as_ref()).await {
+                        return;
+                    }
                     handle_wa_event(&sid, event, client, &tx, &status, &qr, &pair_code).await;
                 }
             })
@@ -316,6 +344,7 @@ impl WhatsAppEngine for WhatsAppRustEngine {
                 pair_code: pair_code_cell,
                 finished,
                 done_rx: tokio::sync::Mutex::new(Some(done_rx)),
+                calls,
             },
         );
 
@@ -1046,6 +1075,28 @@ impl WhatsAppEngine for WhatsAppRustEngine {
             }
         }
         Ok(out)
+    }
+
+    async fn accept_call(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        audio: CallAudioPorts,
+    ) -> Result<(), EngineError> {
+        let client = self.connected_client(session_id).await?;
+        let (_, calls) = self.session_calls(session_id).await?;
+        calls.accept(&client, call_id, audio).await
+    }
+
+    async fn reject_call(&self, session_id: &str, call_id: &str) -> Result<(), EngineError> {
+        let client = self.connected_client(session_id).await?;
+        let (_, calls) = self.session_calls(session_id).await?;
+        calls.reject(&client, call_id).await
+    }
+
+    async fn end_call(&self, session_id: &str, call_id: &str) -> Result<(), EngineError> {
+        let (client, calls) = self.session_calls(session_id).await?;
+        calls.end(Some(&client), call_id).await
     }
 
     async fn get_group_info(
