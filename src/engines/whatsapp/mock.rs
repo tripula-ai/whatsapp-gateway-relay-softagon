@@ -6,8 +6,9 @@ use chrono::{Duration, Utc};
 use tokio::sync::{RwLock, mpsc};
 
 use super::{
-    EngineError, EngineEvent, InboundMessage, PairCodePayload, QrPayload, SendMediaParams,
-    SendResult, SendTextParams, SessionConnectionState, WhatsAppEngine, format_pair_code,
+    CallAudioPorts, CallEndReason, EngineError, EngineEvent, InboundMessage, IncomingCallInfo,
+    PairCodePayload, QrPayload, SendMediaParams, SendResult, SendTextParams,
+    SessionConnectionState, WhatsAppEngine, format_pair_code,
 };
 
 struct MockSessionState {
@@ -17,9 +18,34 @@ struct MockSessionState {
     event_tx: mpsc::Sender<EngineEvent>,
 }
 
+/// State of a fake call in the mock engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockCallState {
+    Ringing,
+    Active,
+    Rejected,
+    Ended,
+}
+
+/// The engine side of a fake call's audio: what the relay sends to the "caller", and a way to
+/// play "caller" audio into the relay.
+#[derive(Clone)]
+pub struct MockCallAudio {
+    pub to_caller: async_channel::Receiver<Vec<i16>>,
+    pub from_caller: async_channel::Sender<Vec<i16>>,
+}
+
+struct MockCall {
+    state: MockCallState,
+    audio: Option<MockCallAudio>,
+}
+
+type MockCallMap = Arc<RwLock<HashMap<(String, String), MockCall>>>;
+
 #[derive(Clone, Default)]
 pub struct MockWhatsAppEngine {
     sessions: Arc<RwLock<HashMap<String, MockSessionState>>>,
+    calls: MockCallMap,
     pub sent_texts: Arc<RwLock<Vec<(String, SendTextParams)>>>,
     pub sent_media: Arc<RwLock<Vec<(String, SendMediaParams)>>>,
 }
@@ -67,6 +93,97 @@ impl MockWhatsAppEngine {
                 })
                 .await;
         }
+    }
+
+    async fn event_tx(&self, session_id: &str) -> Option<mpsc::Sender<EngineEvent>> {
+        let guard = self.sessions.read().await;
+        guard.get(session_id).map(|s| s.event_tx.clone())
+    }
+
+    /// Ring the session's number with a fake 1:1 call.
+    pub async fn simulate_incoming_call(&self, session_id: &str, call: IncomingCallInfo) {
+        self.calls.write().await.insert(
+            (session_id.to_string(), call.call_id.clone()),
+            MockCall {
+                state: MockCallState::Ringing,
+                audio: None,
+            },
+        );
+        if let Some(tx) = self.event_tx(session_id).await {
+            let _ = tx
+                .send(EngineEvent::CallIncoming {
+                    session_id: session_id.to_string(),
+                    call,
+                })
+                .await;
+        }
+    }
+
+    /// The fake caller hangs up, gives up, or the media fails.
+    pub async fn simulate_call_ended(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        reason: CallEndReason,
+    ) {
+        if let Some(call) = self
+            .calls
+            .write()
+            .await
+            .get_mut(&(session_id.to_string(), call_id.to_string()))
+        {
+            call.state = MockCallState::Ended;
+            call.audio = None;
+        }
+        if let Some(tx) = self.event_tx(session_id).await {
+            let _ = tx
+                .send(EngineEvent::CallEnded {
+                    session_id: session_id.to_string(),
+                    call_id: call_id.to_string(),
+                    reason,
+                })
+                .await;
+        }
+    }
+
+    pub async fn call_state(&self, session_id: &str, call_id: &str) -> Option<MockCallState> {
+        self.calls
+            .read()
+            .await
+            .get(&(session_id.to_string(), call_id.to_string()))
+            .map(|c| c.state)
+    }
+
+    /// Audio endpoints of an accepted fake call.
+    pub async fn call_audio(&self, session_id: &str, call_id: &str) -> Option<MockCallAudio> {
+        self.calls
+            .read()
+            .await
+            .get(&(session_id.to_string(), call_id.to_string()))
+            .and_then(|c| c.audio.clone())
+    }
+
+    async fn transition_call(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        from: &[MockCallState],
+        to: MockCallState,
+        audio: Option<MockCallAudio>,
+    ) -> Result<(), EngineError> {
+        let mut calls = self.calls.write().await;
+        let Some(call) = calls.get_mut(&(session_id.to_string(), call_id.to_string())) else {
+            return Err(EngineError::Protocol(format!("unknown call {call_id}")));
+        };
+        if !from.contains(&call.state) {
+            return Err(EngineError::Protocol(format!(
+                "call {call_id} is {:?}",
+                call.state
+            )));
+        }
+        call.state = to;
+        call.audio = audio;
+        Ok(())
     }
 
     pub async fn simulate_qr_expired(&self, session_id: &str) {
@@ -277,6 +394,53 @@ impl WhatsAppEngine for MockWhatsAppEngine {
         if status != SessionConnectionState::Connected {
             return Err(EngineError::NotConnected(session_id.to_string()));
         }
+        Ok(())
+    }
+
+    async fn accept_call(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        audio: CallAudioPorts,
+    ) -> Result<(), EngineError> {
+        if self.get_status(session_id).await? != SessionConnectionState::Connected {
+            return Err(EngineError::NotConnected(session_id.to_string()));
+        }
+        let audio = MockCallAudio {
+            to_caller: audio.outbound,
+            from_caller: audio.inbound,
+        };
+        self.transition_call(
+            session_id,
+            call_id,
+            &[MockCallState::Ringing],
+            MockCallState::Active,
+            Some(audio),
+        )
+        .await
+    }
+
+    async fn reject_call(&self, session_id: &str, call_id: &str) -> Result<(), EngineError> {
+        self.transition_call(
+            session_id,
+            call_id,
+            &[MockCallState::Ringing],
+            MockCallState::Rejected,
+            None,
+        )
+        .await
+    }
+
+    async fn end_call(&self, session_id: &str, call_id: &str) -> Result<(), EngineError> {
+        let _ = self
+            .transition_call(
+                session_id,
+                call_id,
+                &[MockCallState::Ringing, MockCallState::Active],
+                MockCallState::Ended,
+                None,
+            )
+            .await;
         Ok(())
     }
 

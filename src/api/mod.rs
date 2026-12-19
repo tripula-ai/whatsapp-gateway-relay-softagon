@@ -148,6 +148,22 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::messages::subscribe_presence),
         )
         .route(
+            "/v1/sessions/{session_id}/calls",
+            get(routes::calls::list_calls),
+        )
+        .route(
+            "/v1/sessions/{session_id}/calls/{call_id}/accept",
+            post(routes::calls::accept_call),
+        )
+        .route(
+            "/v1/sessions/{session_id}/calls/{call_id}/reject",
+            post(routes::calls::reject_call),
+        )
+        .route(
+            "/v1/sessions/{session_id}/calls/{call_id}/end",
+            post(routes::calls::end_call),
+        )
+        .route(
             "/v1/sessions/{session_id}/groups",
             get(routes::messages::list_groups),
         )
@@ -190,6 +206,17 @@ pub fn build_router(state: AppState) -> Router {
         auth::require_bearer_auth,
     ));
 
+    // The call audio WebSocket also takes `?key=` for clients that cannot set headers.
+    let call_audio = Router::new()
+        .route(
+            "/v1/sessions/{session_id}/calls/{call_id}/audio",
+            get(routes::calls::call_audio),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_bearer_or_query_key,
+        ));
+
     let mut public = Router::new()
         .route("/", get(console::redirect_to_console))
         .route("/manager", get(console::redirect_to_console))
@@ -213,6 +240,7 @@ pub fn build_router(state: AppState) -> Router {
 
     public
         .merge(protected)
+        .merge(call_audio)
         .with_state(state.clone())
         .layer(DefaultBodyLimit::max(state.config.media_max_upload_bytes))
         .layer(SetSensitiveRequestHeadersLayer::new([

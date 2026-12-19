@@ -108,7 +108,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(ObjectStoreMediaStorage::from_config(&config.media)?);
     let wa_engine: Arc<dyn WhatsAppEngine> = Arc::new(
         WhatsAppRustEngine::new(config.sqlite.whatsapp_database_path.clone())
-            .with_announce_online(config.whatsapp_announce_online),
+            .with_announce_online(config.whatsapp_announce_online)
+            .with_calls_enabled(config.calls_enabled),
     );
     let tx_engine = build_transcription_engine(&config.transcription);
 

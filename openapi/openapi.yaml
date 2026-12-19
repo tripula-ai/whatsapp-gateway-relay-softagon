@@ -28,6 +28,11 @@ tags:
     description: Asynchronous local speech-to-text transcription
   - name: Webhooks
     description: Signed webhook subscription management
+  - name: Calls
+    description: |
+      Incoming 1:1 WhatsApp voice calls (off unless `CALLS_ENABLED=true`). The relay reports a
+      ringing call with the `call.incoming` webhook; the client accepts it and streams audio over
+      the per-call WebSocket, and `call.ended` reports how it ended.
 paths:
   /v1/health:
     get:
@@ -701,6 +706,157 @@ paths:
       responses:
         "200":
           description: Group metadata
+  /v1/sessions/{session_id}/calls:
+    get:
+      tags: [Calls]
+      operationId: listCalls
+      summary: List ringing and answered calls on a session (debug)
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+      responses:
+        "200":
+          description: Calls currently known to the relay
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, calls]
+                properties:
+                  enabled:
+                    type: boolean
+                    description: Value of `CALLS_ENABLED`
+                  calls:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Call"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/sessions/{session_id}/calls/{call_id}/accept:
+    post:
+      tags: [Calls]
+      operationId: acceptCall
+      summary: Answer a ringing call
+      description: |
+        Answers the call and binds its audio. Audio flows once the client connects to `audio_ws`;
+        until then the caller hears silence. If no WebSocket connects within 5 seconds (or a
+        connected one drops and none reconnects within 5 seconds) the call is ended with reason
+        `error`.
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - $ref: "#/components/parameters/CallId"
+      responses:
+        "200":
+          description: Call answered
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [call_id, audio_ws]
+                properties:
+                  call_id:
+                    type: string
+                  audio_ws:
+                    type: string
+                    description: Path of the audio WebSocket, e.g. `/v1/sessions/{sid}/calls/{cid}/audio`
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Unknown session or call, or calls are disabled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          description: WhatsApp could not answer the call
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /v1/sessions/{session_id}/calls/{call_id}/reject:
+    post:
+      tags: [Calls]
+      operationId: rejectCall
+      summary: Decline a ringing call
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - $ref: "#/components/parameters/CallId"
+      responses:
+        "200":
+          description: Call declined
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CallActionResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/sessions/{session_id}/calls/{call_id}/end:
+    post:
+      tags: [Calls]
+      operationId: endCall
+      summary: Hang up an answered call
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - $ref: "#/components/parameters/CallId"
+      responses:
+        "200":
+          description: Call ended
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CallActionResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/sessions/{session_id}/calls/{call_id}/audio:
+    get:
+      tags: [Calls]
+      operationId: callAudio
+      summary: Audio WebSocket of an answered call
+      description: |
+        WebSocket upgrade. Authenticate with `Authorization: Bearer <RELAY_API_KEY>` or, for clients
+        that cannot set headers, `?key=<RELAY_API_KEY>`.
+
+        Binary frames in both directions are raw PCM, signed 16-bit little-endian, mono, 16 000 Hz,
+        of any length (the relay re-chunks to 60 ms frames). Relay → client: the caller's voice.
+        Client → relay: what the agent says; it is played in order, with silence whenever the queue
+        is empty.
+
+        Text frames client → relay: `{"type":"clear"}` drops all queued outgoing audio (barge-in).
+        Text frames relay → client: `{"type":"ended","reason":"..."}` before the relay closes the
+        socket at the end of the call.
+
+        One WebSocket per call: a second connection replaces the first, which is closed with code
+        4000.
+      security:
+        - bearerAuth: []
+        - apiKeyQuery: []
+      parameters:
+        - $ref: "#/components/parameters/SessionId"
+        - $ref: "#/components/parameters/CallId"
+      responses:
+        "101":
+          description: Switching protocols to WebSocket
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The call has not been answered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
   /v1/webhooks:
     get:
       tags: [Webhooks]
@@ -816,7 +972,18 @@ components:
       type: http
       scheme: bearer
       description: API key configured via `RELAY_API_KEY`
+    apiKeyQuery:
+      type: apiKey
+      in: query
+      name: key
+      description: "`RELAY_API_KEY` as a query parameter; accepted only by the call audio WebSocket"
   parameters:
+    CallId:
+      name: call_id
+      in: path
+      required: true
+      schema:
+        type: string
     SessionId:
       name: session_id
       in: path
@@ -1114,6 +1281,8 @@ components:
               - session.disconnected
               - message.edited
               - message.revoked
+              - call.incoming
+              - call.ended
         enabled:
           type: boolean
           default: true
@@ -1201,6 +1370,8 @@ components:
             - session.disconnected
             - message.edited
             - message.revoked
+            - call.incoming
+            - call.ended
         session_id:
           type: string
         timestamp:
@@ -1208,3 +1379,83 @@ components:
           format: date-time
         data:
           type: object
+          description: |
+            Event payload. For `call.incoming` see `CallIncomingEvent`; for `call.ended` see
+            `CallEndedEvent`.
+    CallIncomingEvent:
+      type: object
+      required: [session_id, call_id, from, from_phone, is_video, at]
+      properties:
+        session_id:
+          type: string
+        call_id:
+          type: string
+        from:
+          type: string
+          description: Caller JID as WhatsApp addressed the call (often `@lid`)
+        from_phone:
+          type: ["string", "null"]
+          description: Caller phone number, digits only, when WhatsApp shared it
+        from_name:
+          type: string
+          description: Caller's WhatsApp display name; omitted when unknown
+        is_video:
+          type: boolean
+        at:
+          type: string
+          format: date-time
+    CallEndedEvent:
+      type: object
+      required: [session_id, call_id, reason, at]
+      properties:
+        session_id:
+          type: string
+        call_id:
+          type: string
+        reason:
+          type: string
+          enum: [hangup_remote, hangup_local, rejected, missed, error, ended_elsewhere]
+        duration_ms:
+          type: integer
+          description: Time since the call was answered; omitted for calls never answered
+        at:
+          type: string
+          format: date-time
+    Call:
+      type: object
+      required: [session_id, call_id, from, is_video, state, ringing_at, audio_connected]
+      properties:
+        session_id:
+          type: string
+        call_id:
+          type: string
+        from:
+          type: string
+        from_phone:
+          type: ["string", "null"]
+        from_name:
+          type: ["string", "null"]
+        is_video:
+          type: boolean
+        state:
+          type: string
+          enum: [ringing, accepting, active]
+        ringing_at:
+          type: string
+          format: date-time
+        accepted_at:
+          type: ["string", "null"]
+          format: date-time
+        duration_ms:
+          type: ["integer", "null"]
+        audio_connected:
+          type: boolean
+    CallActionResponse:
+      type: object
+      required: [call_id, status]
+      properties:
+        call_id:
+          type: string
+        status:
+          type: string
+          enum: [rejected, ended]

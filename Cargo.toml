@@ -13,7 +13,8 @@ whisper = ["dep:whisper-rs"]
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["multipart", "macros"] }
+async-channel = "2"
+axum = { version = "0.8", features = ["multipart", "macros", "ws"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
@@ -48,8 +49,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
-whatsapp-rust = { version = "0.8", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "signal"] }
+whatsapp-rust = { version = "0.8", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "signal", "voip"] }
 whisper-rs = { version = "0.16", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+tokio-tungstenite = "0.29"

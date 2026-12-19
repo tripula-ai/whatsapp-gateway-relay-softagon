@@ -93,6 +93,29 @@ Tools exposed: `list_sessions`, `create_session`, `create_pairing_link` (zero-lo
 
 ---
 
+## Incoming Voice Calls (experimental)
+
+Off by default. Set `CALLS_ENABLED=true` and the Relay surfaces incoming **1:1 audio calls** to the
+paired number so your backend can answer them with a voice agent. With it off, calls are ignored and
+the phone rings as usual. Media uses whatsapp-rust's `voip` feature (native Opus, so building from
+source needs `cmake`, which the Docker image already has).
+
+1. Subscribe a webhook to `call.incoming` and `call.ended`. `call.incoming` carries
+   `{ session_id, call_id, from, from_phone, from_name?, is_video, at }`; `call.ended` carries
+   `{ session_id, call_id, reason, duration_ms?, at }` with `reason` one of `hangup_remote`,
+   `hangup_local`, `rejected`, `missed`, `error`, `ended_elsewhere`.
+2. `POST /v1/sessions/{session_id}/calls/{call_id}/accept` answers and returns `audio_ws`.
+   `.../reject` declines a ringing call, `.../end` hangs up, and `GET /v1/sessions/{session_id}/calls`
+   lists live calls.
+3. Connect to `audio_ws` (`Authorization: Bearer <RELAY_API_KEY>`, or `?key=<RELAY_API_KEY>` for
+   clients that cannot set headers) within 5 seconds, or the call is ended with `error`. Binary frames
+   both ways are raw PCM s16le mono 16 kHz of any length: the caller's voice comes out, the agent's
+   voice goes in and is played in order with silence in between. Send `{"type":"clear"}` to drop
+   queued agent audio (barge-in); the Relay sends `{"type":"ended","reason":...}` before closing.
+   A second connection replaces the first.
+
+Group calls and outgoing calls are not supported.
+
 ## Hardened Docker Compose
 
 Use the repository's [compose.yaml](compose.yaml) (`read_only: true`, `cap_drop: ALL`, `no-new-privileges:true`, non-root UID `10001`). It builds the image locally from the `Dockerfile` (tagged `softagon/relay:<version>`); to run the prebuilt Docker Hub image instead, replace the `build:` block with `image: softagon/relay:latest`. The port is published on host loopback only (`127.0.0.1:${HOST_PORT:-8080}:8080`); to expose it on a server, put a TLS reverse proxy in front of it or edit the `ports:` mapping deliberately.

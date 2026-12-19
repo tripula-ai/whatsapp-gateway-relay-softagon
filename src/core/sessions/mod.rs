@@ -8,6 +8,7 @@ use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
+use crate::core::calls::CallManager;
 use crate::core::events::EventBus;
 use crate::core::queue::{QueueError, TranscriptionQueue};
 use crate::engines::whatsapp::{
@@ -93,6 +94,7 @@ pub struct SessionManager {
     seen_connected: Mutex<std::collections::HashSet<String>>,
     contact_sync_scheduled: Arc<Mutex<std::collections::HashSet<String>>>,
     reconnect_count: std::sync::atomic::AtomicU64,
+    calls: Arc<CallManager>,
 }
 
 impl SessionManager {
@@ -106,6 +108,7 @@ impl SessionManager {
     ) -> (Arc<Self>, mpsc::Receiver<EngineEvent>) {
         let (event_tx, event_rx) = mpsc::channel(512);
         let rate_limiter = RateLimiter::new(config.session_rate_limit_per_minute);
+        let calls = CallManager::new(engine.clone(), events.clone(), config.calls_enabled);
         let manager = Arc::new(Self {
             db,
             media,
@@ -121,8 +124,14 @@ impl SessionManager {
             seen_connected: Mutex::new(std::collections::HashSet::new()),
             contact_sync_scheduled: Arc::new(Mutex::new(std::collections::HashSet::new())),
             reconnect_count: std::sync::atomic::AtomicU64::new(0),
+            calls,
         });
         (manager, event_rx)
+    }
+
+    /// Incoming voice calls on this relay's sessions.
+    pub fn calls(&self) -> &Arc<CallManager> {
+        &self.calls
     }
 
     pub fn reconnect_count(&self) -> u64 {
@@ -1300,6 +1309,18 @@ impl SessionManager {
 
     async fn handle_engine_event(&self, event: EngineEvent) {
         match event {
+            EngineEvent::CallIncoming { session_id, call } => {
+                self.calls.on_incoming(&session_id, call).await;
+            }
+            EngineEvent::CallEnded {
+                session_id,
+                call_id,
+                reason,
+            } => {
+                self.calls
+                    .on_engine_ended(&session_id, &call_id, reason)
+                    .await;
+            }
             EngineEvent::QrUpdated { session_id, qr } => {
                 self.qr_cache.write().await.insert(session_id, qr);
             }

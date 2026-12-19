@@ -9,6 +9,7 @@ All notable changes to **Softagon Relay** are documented in this file, following
 ## [Unreleased]
 
 ### Added
+- **Incoming voice calls (`CALLS_ENABLED`, default `false`):** enables whatsapp-rust's `voip` feature. Ringing 1:1 calls raise the new `call.incoming` webhook; `POST /v1/sessions/{id}/calls/{call_id}/accept|reject|end` and `GET /v1/sessions/{id}/calls` control them, and `GET /v1/sessions/{id}/calls/{call_id}/audio` is a WebSocket carrying raw PCM s16le mono 16 kHz both ways (re-chunked to 60 ms frames, silence when idle, `{"type":"clear"}` for barge-in, `{"type":"ended"}` before close, Bearer or `?key=` auth). `call.ended` reports `hangup_remote`, `hangup_local`, `rejected`, `missed`, `error` or `ended_elsewhere`. An answered call with no audio WebSocket for 5 s is ended. Building from source now needs `cmake` (bundled libopus).
 - **`WHATSAPP_ANNOUNCE_ONLINE` (default `true`):** set it to `false` so the Relay stops announcing the account as `available` on connect (whatsapp-rust `PresencePolicy::Manual`). While a linked device is shown online, WhatsApp treats it as where the user is reading and stops push notifications on the phone, so an always-on Relay paired to a personal number silenced the phone. Explicit `send_chat_presence` calls are unaffected.
 
 ## [0.4.12] — 2026-12-02

@@ -55,6 +55,7 @@ impl TestHarness {
             media_retention_days: 0,
             session_rate_limit_per_minute: 60,
             whatsapp_announce_online: true,
+            calls_enabled: false,
             sqlite: SqliteConfig {
                 relay_database_path: root.join("relay.db"),
                 whatsapp_database_path: root.join("whatsapp-sessions.db"),
@@ -500,6 +501,11 @@ fn openapi_spec_is_valid_3_2_1_yaml() {
         "/v1/messages/{message_id}/transcription",
         "/v1/webhooks",
         "/v1/webhooks/{webhook_id}",
+        "/v1/sessions/{session_id}/calls",
+        "/v1/sessions/{session_id}/calls/{call_id}/accept",
+        "/v1/sessions/{session_id}/calls/{call_id}/reject",
+        "/v1/sessions/{session_id}/calls/{call_id}/end",
+        "/v1/sessions/{session_id}/calls/{call_id}/audio",
     ] {
         assert!(
             paths.contains_key(serde_yaml_ng::Value::String(expected.to_string())),

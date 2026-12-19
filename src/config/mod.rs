@@ -53,6 +53,10 @@ pub struct AppConfig {
     /// linked device is shown online, WhatsApp stops push notifications on the
     /// user's phone.
     pub whatsapp_announce_online: bool,
+    /// `CALLS_ENABLED=true` lets the relay surface and answer incoming WhatsApp voice
+    /// calls (`call.incoming` / `call.ended` webhooks, `/calls` routes, audio WebSocket).
+    /// Off by default: calls are ignored and the phone rings as usual.
+    pub calls_enabled: bool,
     pub sqlite: SqliteConfig,
     pub media: MediaConfig,
     pub transcription: TranscriptionConfig,
@@ -421,6 +425,7 @@ impl AppConfig {
         }
 
         let whatsapp_announce_online = parse_bool(&lookup, "WHATSAPP_ANNOUNCE_ONLINE", true)?;
+        let calls_enabled = parse_bool(&lookup, "CALLS_ENABLED", false)?;
 
         let mcp_http_enabled = parse_bool(&lookup, "MCP_HTTP_ENABLED", false)?;
         let mcp_http_host = lookup_or(&lookup, "MCP_HTTP_HOST", "127.0.0.1");
@@ -460,6 +465,7 @@ impl AppConfig {
             media_retention_days,
             session_rate_limit_per_minute,
             whatsapp_announce_online,
+            calls_enabled,
             sqlite: SqliteConfig {
                 relay_database_path,
                 whatsapp_database_path,

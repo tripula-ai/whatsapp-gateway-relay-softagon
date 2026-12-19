@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
+use crate::core::calls::CallError;
 use crate::core::queue::QueueError;
 use crate::core::sessions::SessionError;
 use crate::core::webhooks::WebhookError;
@@ -87,6 +88,17 @@ impl From<SessionError> for ApiError {
             SessionError::Engine(e) => Self::ServiceUnavailable(e.to_string()),
             SessionError::Db(e) => Self::Internal(e.to_string()),
             SessionError::Media(e) => Self::Internal(e.to_string()),
+        }
+    }
+}
+
+impl From<CallError> for ApiError {
+    fn from(value: CallError) -> Self {
+        match value {
+            CallError::Disabled => Self::NotFound(value.to_string()),
+            CallError::NotFound(m) => Self::NotFound(format!("call not found: {m}")),
+            CallError::Conflict(m) => Self::Conflict(m),
+            CallError::Engine(e) => SessionError::Engine(e).into(),
         }
     }
 }

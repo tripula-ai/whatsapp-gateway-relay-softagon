@@ -1,5 +1,6 @@
 pub mod mock;
 pub mod whatsapp_rust_adapter;
+mod whatsapp_rust_calls;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -190,6 +191,66 @@ pub enum EngineEvent {
         first_name: Option<String>,
         push_name: Option<String>,
     },
+    /// A 1:1 call is ringing on this session's number.
+    CallIncoming {
+        session_id: String,
+        call: IncomingCallInfo,
+    },
+    /// A call the engine reported earlier ended on its own (the caller hung up, gave up,
+    /// another device answered, or the media path failed).
+    CallEnded {
+        session_id: String,
+        call_id: String,
+        reason: CallEndReason,
+    },
+}
+
+/// What the relay knows about a ringing call.
+#[derive(Debug, Clone)]
+pub struct IncomingCallInfo {
+    pub call_id: String,
+    /// Caller JID as WhatsApp addressed the call (often a `@lid`).
+    pub from: String,
+    /// Caller phone number, digits only, when WhatsApp shared it.
+    pub from_phone: Option<String>,
+    /// Caller's WhatsApp display name, when present.
+    pub from_name: Option<String>,
+    pub is_video: bool,
+    pub at: DateTime<Utc>,
+}
+
+/// Why a call ended. Serialized as the `reason` of the `call.ended` webhook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEndReason {
+    HangupRemote,
+    HangupLocal,
+    Rejected,
+    Missed,
+    Error,
+    EndedElsewhere,
+}
+
+impl CallEndReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HangupRemote => "hangup_remote",
+            Self::HangupLocal => "hangup_local",
+            Self::Rejected => "rejected",
+            Self::Missed => "missed",
+            Self::Error => "error",
+            Self::EndedElsewhere => "ended_elsewhere",
+        }
+    }
+}
+
+/// The audio endpoints of an accepted call, in the media engine's own frame format:
+/// mono i16 PCM at 16 kHz, 960 samples (60 ms) per frame.
+pub struct CallAudioPorts {
+    /// Frames to send to the caller. The relay paces them in real time.
+    pub outbound: async_channel::Receiver<Vec<i16>>,
+    /// Decoded frames of the caller's voice. The engine drops a frame when this is full.
+    pub inbound: async_channel::Sender<Vec<i16>>,
 }
 
 #[derive(Debug, Clone)]
@@ -490,5 +551,29 @@ pub trait WhatsAppEngine: Send + Sync {
             participant_count: 0,
             participants: Vec::new(),
         })
+    }
+
+    /// Answer a ringing call and wire its audio to `audio`.
+    async fn accept_call(
+        &self,
+        _session_id: &str,
+        _call_id: &str,
+        _audio: CallAudioPorts,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Protocol(
+            "calls are not supported by this engine".into(),
+        ))
+    }
+
+    /// Decline a ringing call.
+    async fn reject_call(&self, _session_id: &str, _call_id: &str) -> Result<(), EngineError> {
+        Err(EngineError::Protocol(
+            "calls are not supported by this engine".into(),
+        ))
+    }
+
+    /// Hang up an answered call. Ending a call the engine no longer knows is not an error.
+    async fn end_call(&self, _session_id: &str, _call_id: &str) -> Result<(), EngineError> {
+        Ok(())
     }
 }

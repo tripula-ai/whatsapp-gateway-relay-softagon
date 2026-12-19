@@ -1,0 +1,545 @@
+//! Incoming WhatsApp voice calls: state, webhooks and the audio bridge.
+//!
+//! The engine reports ringing and finished calls; this manager keeps the call table, publishes
+//! `call.incoming` / `call.ended`, answers through the engine, and pairs each answered call
+//! with one audio WebSocket (see `api::routes::calls`). Audio towards the caller is paced here,
+//! one 60 ms frame at a time, with silence whenever nothing is queued.
+
+pub mod audio;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use thiserror::Error;
+use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
+use tracing::{debug, info, warn};
+
+use crate::core::events::EventBus;
+use crate::engines::whatsapp::{
+    CallAudioPorts, CallEndReason, EngineError, IncomingCallInfo, WhatsAppEngine,
+};
+use audio::{FRAME_DURATION, OutgoingQueue};
+
+/// How long an answered call waits for its audio WebSocket before it is ended.
+pub const DEFAULT_WS_WAIT: Duration = Duration::from_secs(5);
+/// A ringing call nobody answered or ended is forgotten after this long.
+pub const DEFAULT_RINGING_TTL: Duration = Duration::from_secs(120);
+/// Frames of the caller's voice kept while no WebSocket is connected (~5 s).
+const INBOUND_BUFFER_FRAMES: usize = 84;
+/// Frames between the pacer and the media engine. Small, so latency stays low.
+const OUTBOUND_BUFFER_FRAMES: usize = 3;
+
+#[derive(Debug, Error)]
+pub enum CallError {
+    #[error("calls are disabled on this relay (set CALLS_ENABLED=true)")]
+    Disabled,
+    #[error("call not found: {0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("engine error: {0}")]
+    Engine(#[from] EngineError),
+}
+
+type CallKey = (String, String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallPhase {
+    Ringing,
+    Accepting,
+    Active,
+}
+
+struct CallEntry {
+    session_id: String,
+    info: IncomingCallInfo,
+    phase: CallPhase,
+    accepted_at: Option<(Instant, DateTime<Utc>)>,
+    media: Option<Arc<CallMedia>>,
+}
+
+/// Public view of a call, for `GET /v1/sessions/{id}/calls`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CallView {
+    pub session_id: String,
+    pub call_id: String,
+    pub from: String,
+    pub from_phone: Option<String>,
+    pub from_name: Option<String>,
+    pub is_video: bool,
+    pub state: CallPhase,
+    pub ringing_at: String,
+    pub accepted_at: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub audio_connected: bool,
+}
+
+/// Result of a successful accept.
+#[derive(Debug, Clone, Serialize)]
+pub struct AcceptedCall {
+    pub call_id: String,
+    pub audio_ws: String,
+}
+
+/// The audio side of one answered call, shared by the pacer and the WebSocket.
+pub struct CallMedia {
+    queue: Mutex<OutgoingQueue>,
+    inbound: async_channel::Receiver<Vec<i16>>,
+    ended: watch::Sender<Option<CallEndReason>>,
+    ws_conn: watch::Sender<u64>,
+    next_conn: AtomicU64,
+}
+
+impl CallMedia {
+    fn new(inbound: async_channel::Receiver<Vec<i16>>) -> Self {
+        Self {
+            queue: Mutex::new(OutgoingQueue::new()),
+            inbound,
+            ended: watch::Sender::new(None),
+            ws_conn: watch::Sender::new(0),
+            next_conn: AtomicU64::new(0),
+        }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, OutgoingQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue agent audio (raw s16le mono 16 kHz bytes, any length).
+    pub fn push_outgoing(&self, pcm: &[u8]) {
+        self.queue().push_pcm_bytes(pcm);
+    }
+
+    /// Drop all queued agent audio (barge-in).
+    pub fn clear_outgoing(&self) {
+        self.queue().clear();
+    }
+
+    /// Samples of agent audio still waiting to be played.
+    pub fn queued_samples(&self) -> usize {
+        self.queue().queued_samples()
+    }
+
+    /// The caller's voice, one 60 ms frame per item.
+    pub fn inbound(&self) -> &async_channel::Receiver<Vec<i16>> {
+        &self.inbound
+    }
+
+    /// Resolves with the reason once the call has ended.
+    pub fn ended(&self) -> watch::Receiver<Option<CallEndReason>> {
+        self.ended.subscribe()
+    }
+
+    /// Resolves when another WebSocket takes this call over.
+    pub fn connection(&self) -> watch::Receiver<u64> {
+        self.ws_conn.subscribe()
+    }
+
+    fn next_frame(&self) -> Vec<i16> {
+        self.queue().next_frame()
+    }
+}
+
+/// A connected audio WebSocket's claim on a call.
+pub struct AudioBinding {
+    pub media: Arc<CallMedia>,
+    pub conn_id: u64,
+}
+
+pub struct CallManager {
+    engine: Arc<dyn WhatsAppEngine>,
+    events: EventBus,
+    enabled: bool,
+    ws_wait: Duration,
+    ringing_ttl: Duration,
+    calls: Mutex<HashMap<CallKey, CallEntry>>,
+}
+
+fn key(session_id: &str, call_id: &str) -> CallKey {
+    (session_id.to_string(), call_id.to_string())
+}
+
+pub fn audio_ws_path(session_id: &str, call_id: &str) -> String {
+    format!("/v1/sessions/{session_id}/calls/{call_id}/audio")
+}
+
+impl CallManager {
+    pub fn new(engine: Arc<dyn WhatsAppEngine>, events: EventBus, enabled: bool) -> Arc<Self> {
+        Self::with_timeouts(
+            engine,
+            events,
+            enabled,
+            DEFAULT_WS_WAIT,
+            DEFAULT_RINGING_TTL,
+        )
+    }
+
+    pub fn with_timeouts(
+        engine: Arc<dyn WhatsAppEngine>,
+        events: EventBus,
+        enabled: bool,
+        ws_wait: Duration,
+        ringing_ttl: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            events,
+            enabled,
+            ws_wait,
+            ringing_ttl,
+            calls: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn table(&self) -> MutexGuard<'_, HashMap<CallKey, CallEntry>> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ensure_enabled(&self) -> Result<(), CallError> {
+        if self.enabled {
+            Ok(())
+        } else {
+            Err(CallError::Disabled)
+        }
+    }
+
+    /// The engine reports a ringing call.
+    pub async fn on_incoming(self: &Arc<Self>, session_id: &str, info: IncomingCallInfo) {
+        if !self.enabled {
+            return;
+        }
+        let k = key(session_id, &info.call_id);
+        {
+            let mut table = self.table();
+            if table.contains_key(&k) {
+                debug!(session_id, call_id = %info.call_id, "duplicate incoming call ignored");
+                return;
+            }
+            table.insert(
+                k.clone(),
+                CallEntry {
+                    session_id: session_id.to_string(),
+                    info: info.clone(),
+                    phase: CallPhase::Ringing,
+                    accepted_at: None,
+                    media: None,
+                },
+            );
+        }
+        info!(session_id, call_id = %info.call_id, is_video = info.is_video, "incoming call");
+        let mut data = serde_json::json!({
+            "session_id": session_id,
+            "call_id": info.call_id,
+            "from": info.from,
+            "from_phone": info.from_phone,
+            "is_video": info.is_video,
+            "at": info.at.to_rfc3339(),
+        });
+        if let Some(name) = info.from_name.as_ref() {
+            data["from_name"] = serde_json::Value::String(name.clone());
+        }
+        if let Err(err) = self.events.publish("call.incoming", session_id, data).await {
+            warn!(session_id, error = %err, "failed to publish call.incoming");
+        }
+
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(manager.ringing_ttl).await;
+            let stale = {
+                let mut table = manager.table();
+                match table.get(&k) {
+                    Some(entry) if entry.phase == CallPhase::Ringing => table.remove(&k),
+                    _ => None,
+                }
+            };
+            if let Some(entry) = stale {
+                manager.finish(entry, CallEndReason::Missed).await;
+            }
+        });
+    }
+
+    /// The engine reports that a call ended on its own.
+    pub async fn on_engine_ended(&self, session_id: &str, call_id: &str, reason: CallEndReason) {
+        let entry = self.table().remove(&key(session_id, call_id));
+        if let Some(entry) = entry {
+            self.finish(entry, reason).await;
+        }
+    }
+
+    /// Answer a ringing call. Audio flows once the audio WebSocket connects.
+    pub async fn accept(
+        self: &Arc<Self>,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<AcceptedCall, CallError> {
+        self.ensure_enabled()?;
+        let k = key(session_id, call_id);
+        let (out_tx, out_rx) = async_channel::bounded(OUTBOUND_BUFFER_FRAMES);
+        let (in_tx, in_rx) = async_channel::bounded(INBOUND_BUFFER_FRAMES);
+        let media = Arc::new(CallMedia::new(in_rx));
+        {
+            let mut table = self.table();
+            let entry = table
+                .get_mut(&k)
+                .ok_or_else(|| CallError::NotFound(call_id.to_string()))?;
+            if entry.phase != CallPhase::Ringing {
+                return Err(CallError::Conflict(format!(
+                    "call {call_id} was already answered"
+                )));
+            }
+            entry.phase = CallPhase::Accepting;
+            entry.media = Some(Arc::clone(&media));
+        }
+        tokio::spawn(run_pacer(Arc::clone(&media), out_tx));
+
+        let ports = CallAudioPorts {
+            outbound: out_rx,
+            inbound: in_tx,
+        };
+        if let Err(err) = self.engine.accept_call(session_id, call_id, ports).await {
+            warn!(session_id, call_id, error = %err, "failed to accept call");
+            let entry = self.take_if_media(&k, &media);
+            if let Some(entry) = entry {
+                self.finish(entry, CallEndReason::Error).await;
+            }
+            return Err(err.into());
+        }
+
+        let still_ours = {
+            let mut table = self.table();
+            match table.get_mut(&k) {
+                Some(entry) if same_media(entry, &media) => {
+                    entry.phase = CallPhase::Active;
+                    entry.accepted_at = Some((Instant::now(), Utc::now()));
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !still_ours {
+            // The call ended (or was ended) while the engine was answering it.
+            let _ = self.engine.end_call(session_id, call_id).await;
+            return Err(CallError::Conflict(format!(
+                "call {call_id} ended while it was being answered"
+            )));
+        }
+        info!(session_id, call_id, "call accepted");
+        self.spawn_ws_watchdog(k, media);
+        Ok(AcceptedCall {
+            call_id: call_id.to_string(),
+            audio_ws: audio_ws_path(session_id, call_id),
+        })
+    }
+
+    /// Decline a ringing call.
+    pub async fn reject(&self, session_id: &str, call_id: &str) -> Result<(), CallError> {
+        self.ensure_enabled()?;
+        let k = key(session_id, call_id);
+        match self.table().get(&k).map(|e| e.phase) {
+            None => return Err(CallError::NotFound(call_id.to_string())),
+            Some(CallPhase::Ringing) => {}
+            Some(_) => {
+                return Err(CallError::Conflict(format!(
+                    "call {call_id} was already answered; use end"
+                )));
+            }
+        }
+        self.engine.reject_call(session_id, call_id).await?;
+        let entry = self.table().remove(&k);
+        if let Some(entry) = entry {
+            self.finish(entry, CallEndReason::Rejected).await;
+        }
+        Ok(())
+    }
+
+    /// Hang up an answered call.
+    pub async fn end(&self, session_id: &str, call_id: &str) -> Result<(), CallError> {
+        self.ensure_enabled()?;
+        let k = key(session_id, call_id);
+        let entry = {
+            let mut table = self.table();
+            match table.get(&k).map(|e| e.phase) {
+                None => return Err(CallError::NotFound(call_id.to_string())),
+                Some(CallPhase::Ringing) => {
+                    return Err(CallError::Conflict(format!(
+                        "call {call_id} is still ringing; use reject"
+                    )));
+                }
+                Some(_) => table.remove(&k),
+            }
+        };
+        if let Some(entry) = entry {
+            self.finish(entry, CallEndReason::HangupLocal).await;
+        }
+        if let Err(err) = self.engine.end_call(session_id, call_id).await {
+            warn!(session_id, call_id, error = %err, "engine failed to end call");
+        }
+        Ok(())
+    }
+
+    /// Calls known on a session (ringing and answered).
+    pub fn list(&self, session_id: &str) -> Vec<CallView> {
+        let table = self.table();
+        let mut views: Vec<CallView> = table
+            .values()
+            .filter(|e| e.session_id == session_id)
+            .map(|e| CallView {
+                session_id: e.session_id.clone(),
+                call_id: e.info.call_id.clone(),
+                from: e.info.from.clone(),
+                from_phone: e.info.from_phone.clone(),
+                from_name: e.info.from_name.clone(),
+                is_video: e.info.is_video,
+                state: e.phase,
+                ringing_at: e.info.at.to_rfc3339(),
+                accepted_at: e.accepted_at.map(|(_, at)| at.to_rfc3339()),
+                duration_ms: e
+                    .accepted_at
+                    .map(|(started, _)| started.elapsed().as_millis() as u64),
+                audio_connected: e.media.as_ref().is_some_and(|m| *m.ws_conn.borrow() != 0),
+            })
+            .collect();
+        views.sort_by(|a, b| a.ringing_at.cmp(&b.ringing_at));
+        views
+    }
+
+    /// The audio side of an answered call, or why there is none.
+    pub fn audio_media(
+        &self,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<Arc<CallMedia>, CallError> {
+        self.ensure_enabled()?;
+        let table = self.table();
+        let entry = table
+            .get(&key(session_id, call_id))
+            .ok_or_else(|| CallError::NotFound(call_id.to_string()))?;
+        match (&entry.phase, &entry.media) {
+            (CallPhase::Active, Some(media)) => Ok(Arc::clone(media)),
+            _ => Err(CallError::Conflict(format!(
+                "call {call_id} has not been accepted"
+            ))),
+        }
+    }
+
+    /// Bind an audio WebSocket to an answered call, replacing any earlier one.
+    pub fn attach_audio(&self, session_id: &str, call_id: &str) -> Result<AudioBinding, CallError> {
+        let media = self.audio_media(session_id, call_id)?;
+        let conn_id = media.next_conn.fetch_add(1, Ordering::AcqRel) + 1;
+        media.ws_conn.send_replace(conn_id);
+        Ok(AudioBinding { media, conn_id })
+    }
+
+    /// An audio WebSocket closed. If it was still the call's current one, the call gets the
+    /// same grace period as after accept to reconnect before it is ended.
+    pub fn detach_audio(self: &Arc<Self>, session_id: &str, call_id: &str, binding: &AudioBinding) {
+        let released = binding.media.ws_conn.send_if_modified(|current| {
+            if *current == binding.conn_id {
+                *current = 0;
+                true
+            } else {
+                false
+            }
+        });
+        if released && binding.media.ended.borrow().is_none() {
+            self.spawn_ws_watchdog(key(session_id, call_id), Arc::clone(&binding.media));
+        }
+    }
+
+    fn spawn_ws_watchdog(self: &Arc<Self>, k: CallKey, media: Arc<CallMedia>) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut conn = media.ws_conn.subscribe();
+            let connected = matches!(
+                tokio::time::timeout(manager.ws_wait, conn.wait_for(|c| *c != 0)).await,
+                Ok(Ok(_))
+            );
+            if connected {
+                return;
+            }
+            let entry = manager.take_if_media(&k, &media);
+            if let Some(entry) = entry {
+                warn!(session_id = %k.0, call_id = %k.1, "no audio WebSocket; ending call");
+                manager.finish(entry, CallEndReason::Error).await;
+                if let Err(err) = manager.engine.end_call(&k.0, &k.1).await {
+                    warn!(session_id = %k.0, call_id = %k.1, error = %err, "engine failed to end call");
+                }
+            }
+        });
+    }
+
+    fn take_if_media(&self, k: &CallKey, media: &Arc<CallMedia>) -> Option<CallEntry> {
+        let mut table = self.table();
+        match table.get(k) {
+            Some(entry) if same_media(entry, media) => table.remove(k),
+            _ => None,
+        }
+    }
+
+    async fn finish(&self, entry: CallEntry, reason: CallEndReason) {
+        if let Some(media) = entry.media.as_ref() {
+            media.ended.send_replace(Some(reason));
+        }
+        let duration_ms = entry
+            .accepted_at
+            .map(|(started, _)| started.elapsed().as_millis() as u64);
+        info!(
+            session_id = %entry.session_id,
+            call_id = %entry.info.call_id,
+            reason = reason.as_str(),
+            duration_ms,
+            "call ended"
+        );
+        let mut data = serde_json::json!({
+            "session_id": entry.session_id,
+            "call_id": entry.info.call_id,
+            "reason": reason.as_str(),
+            "at": Utc::now().to_rfc3339(),
+        });
+        if let Some(ms) = duration_ms {
+            data["duration_ms"] = serde_json::Value::from(ms);
+        }
+        if let Err(err) = self
+            .events
+            .publish("call.ended", &entry.session_id, data)
+            .await
+        {
+            warn!(session_id = %entry.session_id, error = %err, "failed to publish call.ended");
+        }
+    }
+}
+
+fn same_media(entry: &CallEntry, media: &Arc<CallMedia>) -> bool {
+    entry.media.as_ref().is_some_and(|m| Arc::ptr_eq(m, media))
+}
+
+/// Feed the engine one frame every 60 ms: queued agent audio, or silence.
+async fn run_pacer(media: Arc<CallMedia>, out: async_channel::Sender<Vec<i16>>) {
+    let mut ended = media.ended();
+    let mut tick = tokio::time::interval(FRAME_DURATION);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let frame = media.next_frame();
+                // Bounded and lossy: if the engine falls behind, the oldest frame goes first,
+                // so the caller never hears audio that is late by more than a few frames.
+                if out.force_send(frame).is_err() {
+                    break;
+                }
+            }
+            _ = ended.wait_for(Option::is_some) => break,
+        }
+    }
+    out.close();
+}
