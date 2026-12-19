@@ -46,6 +46,8 @@ type MockCallMap = Arc<RwLock<HashMap<(String, String), MockCall>>>;
 pub struct MockWhatsAppEngine {
     sessions: Arc<RwLock<HashMap<String, MockSessionState>>>,
     calls: MockCallMap,
+    accept_delay: Arc<std::sync::Mutex<std::time::Duration>>,
+    hangup_during_accept: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     pub sent_texts: Arc<RwLock<Vec<(String, SendTextParams)>>>,
     pub sent_media: Arc<RwLock<Vec<(String, SendMediaParams)>>>,
 }
@@ -144,6 +146,19 @@ impl MockWhatsAppEngine {
                 })
                 .await;
         }
+    }
+
+    /// Make every later `accept_call` take this long, like a slow relay handshake.
+    pub fn set_accept_delay(&self, delay: std::time::Duration) {
+        *self.accept_delay.lock().unwrap() = delay;
+    }
+
+    /// The fake caller hangs up while the next `accept_call` for this call is running.
+    pub fn hang_up_during_accept(&self, call_id: &str) {
+        self.hangup_during_accept
+            .lock()
+            .unwrap()
+            .insert(call_id.to_string());
     }
 
     pub async fn call_state(&self, session_id: &str, call_id: &str) -> Option<MockCallState> {
@@ -405,6 +420,22 @@ impl WhatsAppEngine for MockWhatsAppEngine {
     ) -> Result<(), EngineError> {
         if self.get_status(session_id).await? != SessionConnectionState::Connected {
             return Err(EngineError::NotConnected(session_id.to_string()));
+        }
+        let delay = *self.accept_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if self.hangup_during_accept.lock().unwrap().remove(call_id) {
+            let _ = self
+                .transition_call(
+                    session_id,
+                    call_id,
+                    &[MockCallState::Ringing],
+                    MockCallState::Ended,
+                    None,
+                )
+                .await;
+            return Err(EngineError::CallEnded(CallEndReason::HangupRemote));
         }
         let audio = MockCallAudio {
             to_caller: audio.outbound,

@@ -692,3 +692,118 @@ async fn ringing_call_nobody_answers_is_forgotten() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(manager.list("s1").is_empty());
 }
+
+fn call_info(call_id: &str) -> IncomingCallInfo {
+    IncomingCallInfo {
+        call_id: call_id.into(),
+        from: "1@lid".into(),
+        from_phone: None,
+        from_name: None,
+        is_video: false,
+        at: Utc::now(),
+    }
+}
+
+/// A call manager over the mock engine with session `s1` connected.
+async fn manager_on_mock() -> (TempDir, Arc<MockWhatsAppEngine>, Arc<CallManager>) {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path(), true);
+    config.ensure_directories().unwrap();
+    let db = Database::connect(&config.sqlite).await.unwrap();
+    let engine = Arc::new(MockWhatsAppEngine::new());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    engine.start_session("s1", tx).await.unwrap();
+    engine
+        .simulate_connected("s1", "5511999999999", "x@s.whatsapp.net")
+        .await;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let events = EventBus::new(db, Arc::new(Notify::new()), 3);
+    let manager = CallManager::new(engine.clone(), events, true);
+    (dir, engine, manager)
+}
+
+#[tokio::test]
+async fn accept_finishes_even_if_the_client_gives_up() {
+    let (_dir, engine, manager) = manager_on_mock().await;
+    engine
+        .simulate_incoming_call("s1", call_info("CALL-C"))
+        .await;
+    manager.on_incoming("s1", call_info("CALL-C")).await;
+    engine.set_accept_delay(Duration::from_millis(300));
+
+    let gave_up =
+        tokio::time::timeout(Duration::from_millis(50), manager.accept("s1", "CALL-C")).await;
+    assert!(gave_up.is_err(), "the request was abandoned mid-accept");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls = manager.list("s1");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        serde_json::to_value(calls[0].state).unwrap(),
+        json!("active")
+    );
+    assert_eq!(
+        engine.call_state("s1", "CALL-C").await,
+        Some(MockCallState::Active)
+    );
+}
+
+#[tokio::test]
+async fn late_offer_for_an_ended_call_does_not_ring_again() {
+    let (_dir, _engine, manager) = manager_on_mock().await;
+    manager.on_incoming("s1", call_info("CALL-L")).await;
+    manager
+        .on_engine_ended("s1", "CALL-L", CallEndReason::Missed)
+        .await;
+    manager.on_incoming("s1", call_info("CALL-L")).await;
+    assert!(manager.list("s1").is_empty());
+}
+
+#[tokio::test]
+async fn failed_reject_still_closes_the_call() {
+    let (_dir, _engine, manager) = manager_on_mock().await;
+    // Known to the manager but not to the engine, so the engine refuses to reject it.
+    manager.on_incoming("s1", call_info("CALL-E")).await;
+    assert!(manager.reject("s1", "CALL-E").await.is_err());
+    assert!(manager.list("s1").is_empty());
+}
+
+#[tokio::test]
+async fn caller_hanging_up_during_accept_reports_hangup_remote() {
+    let relay = Relay::start(true).await;
+    relay.ring("CALL-D").await;
+    relay.wait_listed("CALL-D", "ringing").await;
+    relay.engine.hang_up_during_accept("CALL-D");
+    let (status, _) = relay.post(&relay.calls_path("CALL-D", "accept")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let hook = relay.wait_hook("call.ended", "CALL-D").await;
+    assert_eq!(hook["data"]["reason"], "hangup_remote");
+}
+
+#[tokio::test]
+async fn logout_ends_calls_with_session_closed() {
+    let relay = Relay::start(true).await;
+    relay.ring("CALL-S").await;
+    relay.wait_listed("CALL-S", "ringing").await;
+    let (status, _) = relay.post(&relay.calls_path("CALL-S", "accept")).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut ws = relay.connect_audio("CALL-S").await;
+
+    let (status, _) = relay
+        .post(&format!("/v1/sessions/{}/logout", relay.session_id))
+        .await;
+    assert!(status.is_success(), "{status}");
+    let hook = relay.wait_hook("call.ended", "CALL-S").await;
+    assert_eq!(hook["data"]["reason"], "session_closed");
+
+    let mut notice = None;
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+        if let Message::Text(text) = msg {
+            notice = Some(serde_json::from_str::<Value>(&text).unwrap());
+        }
+    }
+    assert_eq!(
+        notice,
+        Some(json!({"type": "ended", "reason": "session_closed"}))
+    );
+}

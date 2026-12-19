@@ -1414,7 +1414,7 @@ components:
           type: string
         reason:
           type: string
-          enum: [hangup_remote, hangup_local, rejected, missed, error, ended_elsewhere]
+          enum: [hangup_remote, hangup_local, rejected, missed, error, ended_elsewhere, session_closed]
         duration_ms:
           type: integer
           description: Time since the call was answered; omitted for calls never answered

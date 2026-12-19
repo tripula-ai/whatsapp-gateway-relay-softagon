@@ -140,6 +140,17 @@ async fn run_audio_socket(socket: WebSocket, binding: &AudioBinding) {
     let inbound = media.inbound().clone();
     let mut inbound_open = true;
 
+    // Another socket may have taken over between attach and here.
+    if *conn.borrow_and_update() != binding.conn_id {
+        let _ = sink
+            .send(Message::Close(Some(CloseFrame {
+                code: CLOSE_REPLACED,
+                reason: "replaced by a newer connection".into(),
+            })))
+            .await;
+        return;
+    }
+
     let outcome = loop {
         tokio::select! {
             biased;

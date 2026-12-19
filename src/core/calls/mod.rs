@@ -29,6 +29,10 @@ use audio::{FRAME_DURATION, OutgoingQueue};
 pub const DEFAULT_WS_WAIT: Duration = Duration::from_secs(5);
 /// A ringing call nobody answered or ended is forgotten after this long.
 pub const DEFAULT_RINGING_TTL: Duration = Duration::from_secs(120);
+/// Upper bound on how long the engine may take to answer a call.
+pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ended calls are remembered this long, so a late or replayed offer cannot ring them again.
+const RECENTLY_ENDED_TTL: Duration = Duration::from_secs(120);
 /// Frames of the caller's voice kept while no WebSocket is connected (~5 s).
 const INBOUND_BUFFER_FRAMES: usize = 84;
 /// Frames between the pacer and the media engine. Small, so latency stays low.
@@ -159,6 +163,7 @@ pub struct CallManager {
     ws_wait: Duration,
     ringing_ttl: Duration,
     calls: Mutex<HashMap<CallKey, CallEntry>>,
+    recently_ended: Mutex<HashMap<CallKey, Instant>>,
 }
 
 fn key(session_id: &str, call_id: &str) -> CallKey {
@@ -194,6 +199,7 @@ impl CallManager {
             ws_wait,
             ringing_ttl,
             calls: Mutex::new(HashMap::new()),
+            recently_ended: Mutex::new(HashMap::new()),
         })
     }
 
@@ -219,6 +225,10 @@ impl CallManager {
             return;
         }
         let k = key(session_id, &info.call_id);
+        if self.ended_recently(&k) {
+            debug!(session_id, call_id = %info.call_id, "offer for a call that already ended ignored");
+            return;
+        }
         {
             let mut table = self.table();
             if table.contains_key(&k) {
@@ -277,12 +287,29 @@ impl CallManager {
     }
 
     /// Answer a ringing call. Audio flows once the audio WebSocket connects.
+    ///
+    /// The work runs on its own task, so a client that gives up on the HTTP request cannot
+    /// leave the call half answered.
     pub async fn accept(
         self: &Arc<Self>,
         session_id: &str,
         call_id: &str,
     ) -> Result<AcceptedCall, CallError> {
         self.ensure_enabled()?;
+        let manager = Arc::clone(self);
+        let (sid, cid) = (session_id.to_string(), call_id.to_string());
+        tokio::spawn(async move { manager.accept_inner(&sid, &cid).await })
+            .await
+            .map_err(|e| {
+                CallError::Engine(EngineError::Protocol(format!("accept task failed: {e}")))
+            })?
+    }
+
+    async fn accept_inner(
+        self: &Arc<Self>,
+        session_id: &str,
+        call_id: &str,
+    ) -> Result<AcceptedCall, CallError> {
         let k = key(session_id, call_id);
         let (out_tx, out_rx) = async_channel::bounded(OUTBOUND_BUFFER_FRAMES);
         let (in_tx, in_rx) = async_channel::bounded(INBOUND_BUFFER_FRAMES);
@@ -306,13 +333,35 @@ impl CallManager {
             outbound: out_rx,
             inbound: in_tx,
         };
-        if let Err(err) = self.engine.accept_call(session_id, call_id, ports).await {
-            warn!(session_id, call_id, error = %err, "failed to accept call");
-            let entry = self.take_if_media(&k, &media);
-            if let Some(entry) = entry {
-                self.finish(entry, CallEndReason::Error).await;
+        let answered = tokio::time::timeout(
+            ACCEPT_TIMEOUT,
+            self.engine.accept_call(session_id, call_id, ports),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(EngineError::Protocol(
+                "timed out answering the call".to_string(),
+            ))
+        });
+        if let Err(err) = answered {
+            let (reason, result) = match err {
+                EngineError::CallEnded(reason) => (
+                    reason,
+                    Err(CallError::Conflict(format!(
+                        "call {call_id} ended before it was answered"
+                    ))),
+                ),
+                other => {
+                    warn!(session_id, call_id, error = %other, "failed to accept call");
+                    // Best effort: do not leave the call ringing or half answered.
+                    let _ = self.engine.end_call(session_id, call_id).await;
+                    (CallEndReason::Error, Err(other.into()))
+                }
+            };
+            if let Some(entry) = self.take_if_media(&k, &media) {
+                self.finish(entry, reason).await;
             }
-            return Err(err.into());
+            return result;
         }
 
         let still_ours = {
@@ -354,12 +403,59 @@ impl CallManager {
                 )));
             }
         }
-        self.engine.reject_call(session_id, call_id).await?;
+        let rejected = self.engine.reject_call(session_id, call_id).await;
+        let reason = match &rejected {
+            Ok(()) => CallEndReason::Rejected,
+            Err(err) => {
+                warn!(session_id, call_id, error = %err, "engine failed to reject call");
+                CallEndReason::Error
+            }
+        };
         let entry = self.table().remove(&k);
         if let Some(entry) = entry {
-            self.finish(entry, CallEndReason::Rejected).await;
+            self.finish(entry, reason).await;
         }
-        Ok(())
+        rejected.map_err(CallError::from)
+    }
+
+    /// End every call of a session that is going away (logout, delete, reconnect, disconnect).
+    pub async fn end_all_for_session(&self, session_id: &str, reason: CallEndReason) {
+        let entries: Vec<CallEntry> = {
+            let mut table = self.table();
+            let keys: Vec<CallKey> = table
+                .keys()
+                .filter(|(sid, _)| sid == session_id)
+                .cloned()
+                .collect();
+            keys.iter().filter_map(|k| table.remove(k)).collect()
+        };
+        for entry in entries {
+            let call_id = entry.info.call_id.clone();
+            let answered = entry.phase != CallPhase::Ringing;
+            self.finish(entry, reason).await;
+            if answered && let Err(err) = self.engine.end_call(session_id, &call_id).await {
+                debug!(session_id, call_id, error = %err, "engine could not end call of closing session");
+            }
+        }
+    }
+
+    fn ended_recently(&self, k: &CallKey) -> bool {
+        let recent = self
+            .recently_ended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        recent
+            .get(k)
+            .is_some_and(|at| at.elapsed() < RECENTLY_ENDED_TTL)
+    }
+
+    fn remember_ended(&self, k: CallKey) {
+        let mut recent = self
+            .recently_ended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        recent.retain(|_, at| at.elapsed() < RECENTLY_ENDED_TTL);
+        recent.insert(k, Instant::now());
     }
 
     /// Hang up an answered call.
@@ -487,6 +583,7 @@ impl CallManager {
     }
 
     async fn finish(&self, entry: CallEntry, reason: CallEndReason) {
+        self.remember_ended(key(&entry.session_id, &entry.info.call_id));
         if let Some(media) = entry.media.as_ref() {
             media.ended.send_replace(Some(reason));
         }

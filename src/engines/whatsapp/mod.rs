@@ -21,6 +21,9 @@ pub enum EngineError {
     Media(String),
     #[error("protocol engine error: {0}")]
     Protocol(String),
+    /// The call ended (for example the caller hung up) while the engine was acting on it.
+    #[error("call already ended: {}", .0.as_str())]
+    CallEnded(CallEndReason),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +232,8 @@ pub enum CallEndReason {
     Missed,
     Error,
     EndedElsewhere,
+    /// The session the call belonged to was logged out, deleted, reconnected or disconnected.
+    SessionClosed,
 }
 
 impl CallEndReason {
@@ -240,6 +245,7 @@ impl CallEndReason {
             Self::Missed => "missed",
             Self::Error => "error",
             Self::EndedElsewhere => "ended_elsewhere",
+            Self::SessionClosed => "session_closed",
         }
     }
 }

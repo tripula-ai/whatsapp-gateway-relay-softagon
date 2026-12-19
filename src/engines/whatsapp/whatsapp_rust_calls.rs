@@ -29,6 +29,9 @@ const TERMINATE_REJECTED_ELSEWHERE: &str = "rejected_elsewhere";
 
 enum CallSlot {
     Ringing(Box<IncomingCall>),
+    /// `accept()` is running. A hangup that arrives meanwhile is recorded here and reported
+    /// to the caller of `accept` instead of as a separate event.
+    Answering(Option<CallEndReason>),
     Active(CallHandle),
 }
 
@@ -144,17 +147,28 @@ impl SessionCalls {
             CallAction::Terminate {
                 call_id, reason, ..
             } => {
-                let slot = self.slots().remove(call_id);
-                let reason = match slot {
-                    None => return,
-                    Some(CallSlot::Active(_)) => CallEndReason::HangupRemote,
-                    Some(CallSlot::Ringing(_)) => match reason.as_deref() {
-                        Some(TERMINATE_ACCEPTED_ELSEWHERE) | Some(TERMINATE_REJECTED_ELSEWHERE) => {
-                            CallEndReason::EndedElsewhere
+                let elsewhere = matches!(
+                    reason.as_deref(),
+                    Some(TERMINATE_ACCEPTED_ELSEWHERE) | Some(TERMINATE_REJECTED_ELSEWHERE)
+                );
+                let reason = {
+                    let mut slots = self.slots();
+                    match slots.get_mut(call_id) {
+                        None => return,
+                        Some(CallSlot::Answering(ended)) => {
+                            *ended = Some(if elsewhere {
+                                CallEndReason::EndedElsewhere
+                            } else {
+                                CallEndReason::HangupRemote
+                            });
+                            return;
                         }
-                        _ => CallEndReason::Missed,
-                    },
+                        Some(CallSlot::Active(_)) => CallEndReason::HangupRemote,
+                        Some(CallSlot::Ringing(_)) if elsewhere => CallEndReason::EndedElsewhere,
+                        Some(CallSlot::Ringing(_)) => CallEndReason::Missed,
+                    }
                 };
+                self.slots().remove(call_id);
                 self.emit_ended(call_id, reason).await;
             }
             _ => {}
@@ -164,8 +178,12 @@ impl SessionCalls {
     async fn end_ringing(&self, call_id: &str, reason: CallEndReason) {
         let removed = {
             let mut slots = self.slots();
-            match slots.get(call_id) {
+            match slots.get_mut(call_id) {
                 Some(CallSlot::Ringing(_)) => slots.remove(call_id).is_some(),
+                Some(CallSlot::Answering(ended)) => {
+                    ended.get_or_insert(reason);
+                    false
+                }
                 _ => false,
             }
         };
@@ -189,8 +207,8 @@ impl SessionCalls {
         let mut slots = self.slots();
         match slots.remove(call_id) {
             Some(CallSlot::Ringing(call)) => Ok(call),
-            Some(active @ CallSlot::Active(_)) => {
-                slots.insert(call_id.to_string(), active);
+            Some(other) => {
+                slots.insert(call_id.to_string(), other);
                 Err(EngineError::Protocol(format!(
                     "call {call_id} was already answered"
                 )))
@@ -208,20 +226,36 @@ impl SessionCalls {
         audio: CallAudioPorts,
     ) -> Result<(), EngineError> {
         let incoming = self.take_ringing(call_id)?;
+        self.slots()
+            .insert(call_id.to_string(), CallSlot::Answering(None));
         // Opus rather than MLOW: MLOW's decoder drops the caller's first frames of each
         // talkspurt. The library still follows the codec the caller's offer selects.
-        let handle = client
+        let started = client
             .voip()
             .accept(&incoming)
             .audio_opus(audio.outbound, audio.inbound)
             .start()
-            .await
-            .map_err(|e| EngineError::Protocol(format!("failed to answer call: {e}")))?;
-        self.slots()
-            .insert(call_id.to_string(), CallSlot::Active(handle.clone()));
-        info!(session_id = %self.session_id, call_id, "answered call");
-        self.spawn_ended_watch(call_id.to_string(), handle);
-        Ok(())
+            .await;
+        let ended_meanwhile = match self.slots().remove(call_id) {
+            Some(CallSlot::Answering(ended)) => ended,
+            // Removed by `end` while answering: treat as a local hangup.
+            _ => Some(CallEndReason::HangupLocal),
+        };
+        match (started, ended_meanwhile) {
+            (Ok(handle), None) => {
+                self.slots()
+                    .insert(call_id.to_string(), CallSlot::Active(handle.clone()));
+                info!(session_id = %self.session_id, call_id, "answered call");
+                self.spawn_ended_watch(call_id.to_string(), handle);
+                Ok(())
+            }
+            (Ok(handle), Some(reason)) => {
+                let _ = handle.terminate().await;
+                Err(EngineError::CallEnded(reason))
+            }
+            (Err(_), Some(reason)) => Err(EngineError::CallEnded(reason)),
+            (Err(e), None) => Err(EngineError::Protocol(format!("failed to answer call: {e}"))),
+        }
     }
 
     fn spawn_ended_watch(&self, call_id: String, handle: CallHandle) {
@@ -286,7 +320,7 @@ impl SessionCalls {
     ) -> Result<(), EngineError> {
         let slot = self.slots().remove(call_id);
         match slot {
-            None => Ok(()),
+            None | Some(CallSlot::Answering(_)) => Ok(()),
             Some(CallSlot::Active(handle)) => {
                 match handle.terminate().await {
                     CallTermination::PeerNotified | CallTermination::AlreadyEnded => {}

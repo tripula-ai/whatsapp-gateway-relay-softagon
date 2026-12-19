@@ -103,7 +103,8 @@ source needs `cmake`, which the Docker image already has).
 1. Subscribe a webhook to `call.incoming` and `call.ended`. `call.incoming` carries
    `{ session_id, call_id, from, from_phone, from_name?, is_video, at }`; `call.ended` carries
    `{ session_id, call_id, reason, duration_ms?, at }` with `reason` one of `hangup_remote`,
-   `hangup_local`, `rejected`, `missed`, `error`, `ended_elsewhere`.
+   `hangup_local`, `rejected`, `missed`, `error`, `ended_elsewhere`, `session_closed` (the session
+   was logged out, deleted, reconnected or disconnected).
 2. `POST /v1/sessions/{session_id}/calls/{call_id}/accept` answers and returns `audio_ws`.
    `.../reject` declines a ringing call, `.../end` hangs up, and `GET /v1/sessions/{session_id}/calls`
    lists live calls.
