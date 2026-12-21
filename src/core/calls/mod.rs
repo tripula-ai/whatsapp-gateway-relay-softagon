@@ -43,6 +43,9 @@ const INBOUND_BUFFER_FRAMES: usize = 84;
 const OUTBOUND_BUFFER_FRAMES: usize = 3;
 /// An outgoing call nobody answers is given up after this long (reason `no_answer`).
 pub const DEFAULT_RING_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long an answered outgoing call waits for its audio WebSocket. Longer than for incoming
+/// calls: a client that opens the socket on `call.answered` pays the webhook's latency first.
+pub const DEFAULT_OUTGOING_WS_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Error)]
 pub enum CallError {
@@ -134,6 +137,8 @@ pub struct CallMedia {
     next_conn: AtomicU64,
     /// Set once the other party is on the line. Agent audio sent earlier is dropped.
     answered: AtomicBool,
+    /// Media of a call this relay placed (longer audio-socket grace).
+    outgoing: bool,
 }
 
 impl CallMedia {
@@ -145,6 +150,14 @@ impl CallMedia {
             ws_conn: watch::Sender::new(0),
             next_conn: AtomicU64::new(0),
             answered: AtomicBool::new(false),
+            outgoing: false,
+        }
+    }
+
+    fn new_outgoing(inbound: async_channel::Receiver<Vec<i16>>) -> Self {
+        Self {
+            outgoing: true,
+            ..Self::new(inbound)
         }
     }
 
@@ -212,10 +225,16 @@ pub struct CallManager {
     ringing_ttl: Duration,
     /// Milliseconds an outgoing call may ring before it is given up.
     ring_timeout_ms: AtomicU64,
+    /// Milliseconds an answered outgoing call waits for its audio WebSocket.
+    outgoing_ws_wait_ms: AtomicU64,
     calls: Mutex<HashMap<CallKey, CallEntry>>,
     recently_ended: Mutex<HashMap<CallKey, Instant>>,
     /// Sessions with an outgoing call being placed (no call id yet).
     placing: Mutex<HashSet<String>>,
+    /// Sessions closed while one of their calls was being placed: the call is ended on arrival.
+    closed_while_placing: Mutex<HashSet<String>>,
+    /// Orders call webhooks of one call: `call.answered` is never published after `call.ended`.
+    publish_order: tokio::sync::Mutex<()>,
 }
 
 fn key(session_id: &str, call_id: &str) -> CallKey {
@@ -251,9 +270,12 @@ impl CallManager {
             ws_wait,
             ringing_ttl,
             ring_timeout_ms: AtomicU64::new(DEFAULT_RING_TIMEOUT.as_millis() as u64),
+            outgoing_ws_wait_ms: AtomicU64::new(DEFAULT_OUTGOING_WS_WAIT.as_millis() as u64),
             calls: Mutex::new(HashMap::new()),
             recently_ended: Mutex::new(HashMap::new()),
             placing: Mutex::new(HashSet::new()),
+            closed_while_placing: Mutex::new(HashSet::new()),
+            publish_order: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -269,6 +291,20 @@ impl CallManager {
 
     fn ring_timeout(&self) -> Duration {
         Duration::from_millis(self.ring_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// How long an answered outgoing call waits for its audio WebSocket (default 20 s).
+    pub fn set_outgoing_ws_wait(&self, wait: Duration) {
+        self.outgoing_ws_wait_ms
+            .store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn ws_wait_for(&self, media: &CallMedia) -> Duration {
+        if media.outgoing {
+            Duration::from_millis(self.outgoing_ws_wait_ms.load(Ordering::Relaxed))
+        } else {
+            self.ws_wait
+        }
     }
 
     fn table(&self) -> MutexGuard<'_, HashMap<CallKey, CallEntry>> {
@@ -291,6 +327,14 @@ impl CallManager {
         let k = key(session_id, &info.call_id);
         if self.ended_recently(&k) {
             debug!(session_id, call_id = %info.call_id, "offer for a call that already ended ignored");
+            return;
+        }
+        if self.has_outgoing_call(session_id) {
+            // One call per session: the line is busy with a call we placed (or are placing).
+            info!(session_id, call_id = %info.call_id, "incoming call rejected: an outgoing call is on");
+            if let Err(err) = self.engine.reject_call(session_id, &info.call_id).await {
+                debug!(session_id, call_id = %info.call_id, error = %err, "could not reject incoming call");
+            }
             return;
         }
         {
@@ -324,7 +368,10 @@ impl CallManager {
         if let Some(name) = info.from_name.as_ref() {
             data["from_name"] = serde_json::Value::String(name.clone());
         }
-        if let Err(err) = self.events.publish("call.incoming", session_id, data).await {
+        let order = self.publish_order.lock().await;
+        let published = self.events.publish("call.incoming", session_id, data).await;
+        drop(order);
+        if let Err(err) = published {
             warn!(session_id, error = %err, "failed to publish call.incoming");
         }
 
@@ -492,6 +539,7 @@ impl CallManager {
 
     /// End every call of a session that is going away (logout, delete, reconnect, disconnect).
     pub async fn end_all_for_session(&self, session_id: &str, reason: CallEndReason) {
+        self.mark_closed_if_placing(session_id);
         let entries: Vec<CallEntry> = {
             let mut table = self.table();
             let keys: Vec<CallKey> = table
@@ -631,8 +679,9 @@ impl CallManager {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let mut conn = media.ws_conn.subscribe();
+            let wait = manager.ws_wait_for(&media);
             let connected = matches!(
-                tokio::time::timeout(manager.ws_wait, conn.wait_for(|c| *c != 0)).await,
+                tokio::time::timeout(wait, conn.wait_for(|c| *c != 0)).await,
                 Ok(Ok(_))
             );
             if connected {
@@ -688,11 +737,13 @@ impl CallManager {
         if let Some(ms) = duration_ms {
             data["duration_ms"] = serde_json::Value::from(ms);
         }
-        if let Err(err) = self
+        let order = self.publish_order.lock().await;
+        let published = self
             .events
             .publish("call.ended", &entry.session_id, data)
-            .await
-        {
+            .await;
+        drop(order);
+        if let Err(err) = published {
             warn!(session_id = %entry.session_id, error = %err, "failed to publish call.ended");
         }
     }

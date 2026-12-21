@@ -9,7 +9,9 @@
 //! - answered: `CallEvent::MediaConnected` on the handle's event queue (the callee's `<accept>`
 //!   was verified, receive keys installed and the relay allocated);
 //! - declined: a `<reject>` stanza (`Event::IncomingCall` with `CallAction::Reject`) without a
-//!   reason. `busy` / `enc` rejects are per device and the other devices keep ringing;
+//!   reason. `busy` / `enc` rejects are per device (a companion without voice also says `busy`)
+//!   and the other devices keep ringing, so they are ignored; the library does not expose how
+//!   many devices ring, so the relay never reports `busy`;
 //! - hung up / gave up: a `<terminate>` stanza (`CallAction::Terminate`);
 //! - media failure: `RelayAllocateFailed` / `RelayAllocateTimedOut` / `MediaSetupFailed` /
 //!   `RelayReconnectTimedOut`.
@@ -50,8 +52,6 @@ struct OutgoingSlot {
     handle: CallHandle,
     /// Set on `MediaConnected`: the callee picked up.
     answered: Arc<AtomicBool>,
-    /// A callee device rejected with `busy`.
-    busy: Arc<AtomicBool>,
 }
 
 enum CallSlot {
@@ -217,16 +217,12 @@ impl SessionCalls {
     async fn on_outgoing_reject(&self, call_id: &str, reason: Option<&str>) {
         let ended = {
             let mut slots = self.slots();
-            let Some(CallSlot::Outgoing(out)) = slots.get(call_id) else {
+            if !matches!(slots.get(call_id), Some(CallSlot::Outgoing(_))) {
                 return;
-            };
+            }
             match reason {
                 // Per device: the callee's other devices keep ringing (the library keeps the call).
-                Some(REJECT_BUSY) => {
-                    out.busy.store(true, Ordering::Release);
-                    false
-                }
-                Some(REJECT_ENC) => false,
+                Some(REJECT_BUSY) | Some(REJECT_ENC) => false,
                 _ => slots.remove(call_id).is_some(),
             }
         };
@@ -253,17 +249,21 @@ impl SessionCalls {
             .audio_opus(audio.outbound, audio.inbound)
             .start()
             .await
-            .map_err(|e| match e {
-                whatsapp_rust::CallError::NoDevices => {
-                    EngineError::NotOnWhatsApp("the number has no WhatsApp devices".into())
+            .map_err(|e| {
+                // The library's message may carry a JID: log and return only the kind.
+                let kind = call_error_kind(&e);
+                warn!(session_id = %self.session_id, error = kind, "whatsapp-rust refused the call");
+                match e {
+                    whatsapp_rust::CallError::NoDevices => {
+                        EngineError::NotOnWhatsApp("the number has no WhatsApp devices".into())
+                    }
+                    _ => EngineError::Protocol(format!("failed to place call ({kind})")),
                 }
-                other => EngineError::Protocol(format!("failed to place call: {other}")),
             })?;
         let call_id = handle.call_id().to_string();
         let slot = OutgoingSlot {
             handle: handle.clone(),
             answered: Arc::new(AtomicBool::new(false)),
-            busy: Arc::new(AtomicBool::new(false)),
         };
         self.slots()
             .insert(call_id.clone(), CallSlot::Outgoing(slot.clone()));
@@ -324,14 +324,6 @@ impl SessionCalls {
                 calls.emit_ended(&call_id, reason).await;
             }
         });
-    }
-
-    /// Whether a callee device said it is on another call.
-    pub(super) fn outgoing_busy(&self, call_id: &str) -> bool {
-        matches!(
-            self.slots().get(call_id),
-            Some(CallSlot::Outgoing(out)) if out.busy.load(Ordering::Acquire)
-        )
     }
 
     async fn end_ringing(&self, call_id: &str, reason: CallEndReason) {
@@ -503,14 +495,27 @@ impl SessionCalls {
 }
 
 /// Why a placed call ended when no stanza said so: the library tore it down on its own.
-/// Before an answer that is a decline we did not see as a stanza (or failed media); after,
-/// the callee went away (or the media did).
+/// Before an answer we cannot tell why, so it is `failed`; after, the callee went away (or the
+/// media did).
 fn outgoing_end_reason(answered: bool, media_failed: bool) -> CallEndReason {
     match (answered, media_failed) {
         (true, true) => CallEndReason::Error,
         (true, false) => CallEndReason::HangupRemote,
-        (false, true) => CallEndReason::Failed,
-        (false, false) => CallEndReason::Rejected,
+        (false, _) => CallEndReason::Failed,
+    }
+}
+
+/// A short name for a whatsapp-rust call error, for logs and API errors.
+fn call_error_kind(error: &whatsapp_rust::CallError) -> &'static str {
+    use whatsapp_rust::CallError as E;
+    match error {
+        E::Send(_) => "send",
+        E::NoDevices => "no_devices",
+        E::Setup(_) => "setup",
+        E::Connect(_) => "connect",
+        E::Media(_) => "media",
+        E::MissingAudio => "missing_audio",
+        _ => "other",
     }
 }
 
@@ -531,7 +536,7 @@ mod tests {
 
     #[test]
     fn outgoing_calls_ended_by_the_library_get_a_reason() {
-        assert_eq!(outgoing_end_reason(false, false), CallEndReason::Rejected);
+        assert_eq!(outgoing_end_reason(false, false), CallEndReason::Failed);
         assert_eq!(outgoing_end_reason(false, true), CallEndReason::Failed);
         assert_eq!(
             outgoing_end_reason(true, false),

@@ -105,7 +105,7 @@ source needs `cmake`, which the Docker image already has).
    `{ session_id, call_id, direction, to?, reason, duration_ms?, at }` with `reason` one of
    `hangup_remote`, `hangup_local`, `rejected`, `missed`, `error`, `ended_elsewhere`,
    `session_closed` (the session was logged out, deleted, reconnected or disconnected), and for
-   outgoing calls also `no_answer`, `busy`, `failed`.
+   outgoing calls also `no_answer`, `failed` (and the reserved `busy`).
 2. `POST /v1/sessions/{session_id}/calls/{call_id}/accept` answers and returns `audio_ws`.
    `.../reject` declines a ringing call, `.../end` hangs up, and `GET /v1/sessions/{session_id}/calls`
    lists live calls.
@@ -117,15 +117,22 @@ source needs `cmake`, which the Docker image already has).
    A second connection replaces the first.
 
 **Outgoing calls.** `POST /v1/sessions/{session_id}/calls` with `{"to": "5511988887777"}` (E.164
-digits, no `+`) rings that number and returns `201 {call_id, to, direction: "outgoing"}`. Errors:
-400 bad number, 404 unknown session, 409 a call (in either direction) is already on the session,
-422 calls disabled or the number is not on WhatsApp, 502 engine error. When the callee picks up the
-Relay sends `call.answered` `{ session_id, call_id, to, at }`; open the same `audio_ws` path
-(`/v1/sessions/{sid}/calls/{call_id}/audio`) right after placing (it stays quiet and agent audio is
-dropped until the answer) or on `call.answered` (within 5 seconds). Nobody answering for 45 seconds
-ends the call with `no_answer` (`busy` if a callee device said it is on another call); a declined
-call ends with `rejected`. `call.ended` of an outgoing call carries `"direction": "outgoing"`, `to`
-and `duration_ms` (0 if never answered). `.../end` stops a ringing outgoing call too.
+digits, no `+`) rings exactly that number (no 9th-digit or other variants) and returns
+`201 {call_id, to, direction: "outgoing"}`. Errors: 400 bad number, 404 unknown session, 409 a call
+(in either direction) is already on the session, 422 calls disabled or the number is not on
+WhatsApp, 502 engine error. **Do not retry a failed POST automatically**: a 502 can come after the
+offer already reached WhatsApp, so the callee may be ringing.
+
+Open the audio socket (`/v1/sessions/{sid}/calls/{call_id}/audio`) right after the POST: it stays
+quiet, and agent audio is dropped, until the callee picks up. When they do, the Relay sends
+`call.answered` `{ session_id, call_id, to, at }`; opening the socket only then also works, within
+20 seconds of the answer. Nobody answering for 45 seconds ends the call with `no_answer`; a declined
+call ends with `rejected`; a call the library tears down before an answer for an unknown reason ends
+with `failed`. (`busy` is reserved: WhatsApp reports it per callee device, and a companion without
+voice says it too, so the Relay reports a ring-out as `no_answer`.) `call.ended` of an outgoing call
+carries `"direction": "outgoing"`, `to` and `duration_ms` (0 if never answered). `.../end` stops a
+ringing outgoing call too. While an outgoing call is on (or being placed), incoming calls to the
+number are declined and no `call.incoming` is sent.
 
 Group and video calls are not supported.
 

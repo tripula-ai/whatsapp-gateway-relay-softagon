@@ -123,7 +123,14 @@ impl ApiError {
             }
             CallError::Engine(EngineError::InvalidRecipient(m)) => Self::BadRequest(m),
             CallError::Engine(EngineError::SessionNotFound(m)) => Self::NotFound(m),
-            CallError::Engine(e) => Self::BadGateway(e.to_string()),
+            // Engine messages may carry a JID: answer with a fixed text per kind.
+            CallError::Engine(EngineError::NotConnected(_)) => {
+                Self::BadGateway("the session is not connected to WhatsApp".into())
+            }
+            CallError::Engine(e) => Self::BadGateway(format!(
+                "could not place the call ({}); the callee may still be ringing, do not retry automatically",
+                e.kind()
+            )),
         }
     }
 }

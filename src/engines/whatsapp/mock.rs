@@ -51,8 +51,8 @@ pub struct MockWhatsAppEngine {
     accept_delay: Arc<std::sync::Mutex<std::time::Duration>>,
     hangup_during_accept: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     not_on_whatsapp: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    busy_calls: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     next_outgoing: Arc<std::sync::atomic::AtomicU64>,
+    place_delay: Arc<std::sync::Mutex<std::time::Duration>>,
     /// Outgoing calls placed: (session id, number, call id).
     pub placed_calls: Arc<RwLock<Vec<(String, String, String)>>>,
     pub sent_texts: Arc<RwLock<Vec<(String, SendTextParams)>>>,
@@ -168,17 +168,17 @@ impl MockWhatsAppEngine {
             .insert(call_id.to_string());
     }
 
+    /// Make every later `place_call` take this long after the offer is "sent".
+    pub fn set_place_delay(&self, delay: std::time::Duration) {
+        *self.place_delay.lock().unwrap() = delay;
+    }
+
     /// Calls to this number fail as "not on WhatsApp".
     pub fn mark_not_on_whatsapp(&self, phone: &str) {
         self.not_on_whatsapp
             .lock()
             .unwrap()
             .insert(phone.to_string());
-    }
-
-    /// A device of this outgoing call's callee says it is on another call.
-    pub fn mark_callee_busy(&self, call_id: &str) {
-        self.busy_calls.lock().unwrap().insert(call_id.to_string());
     }
 
     /// The callee of an outgoing call picks up.
@@ -567,16 +567,16 @@ impl WhatsAppEngine for MockWhatsAppEngine {
                 }),
             },
         );
+        let delay = *self.place_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         self.placed_calls.write().await.push((
             session_id.to_string(),
             to.to_string(),
             call_id.clone(),
         ));
         Ok(call_id)
-    }
-
-    async fn outgoing_call_busy(&self, _session_id: &str, call_id: &str) -> bool {
-        self.busy_calls.lock().unwrap().contains(call_id)
     }
 
     async fn resolve_contact(

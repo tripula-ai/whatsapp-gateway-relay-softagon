@@ -1121,12 +1121,6 @@ async fn outgoing_calls_that_never_connect_report_why() {
         "the relay stopped the ringing"
     );
 
-    // Rings out after a callee device said it is on another call.
-    let call_id = relay.place_ok().await;
-    relay.engine.mark_callee_busy(&call_id);
-    let hook = relay.wait_hook("call.ended", &call_id).await;
-    assert_eq!(hook["data"]["reason"], "busy");
-
     // An answer that arrives after the ring timeout changes nothing.
     relay
         .engine
@@ -1173,6 +1167,121 @@ async fn logout_ends_a_ringing_outgoing_call() {
     let hook = relay.wait_hook("call.ended", &call_id).await;
     assert_eq!(hook["data"]["reason"], "session_closed");
     assert_eq!(hook["data"]["duration_ms"], 0);
+    assert_eq!(
+        relay.engine.call_state(&relay.session_id, &call_id).await,
+        Some(MockCallState::Ended)
+    );
+}
+
+#[tokio::test]
+async fn incoming_call_during_an_outgoing_call_is_rejected() {
+    let relay = Relay::start(true).await;
+    let call_id = relay.place_ok().await;
+    relay.ring("CALL-WAITING").await;
+    for _ in 0..100 {
+        if relay
+            .engine
+            .call_state(&relay.session_id, "CALL-WAITING")
+            .await
+            == Some(MockCallState::Rejected)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        relay
+            .engine
+            .call_state(&relay.session_id, "CALL-WAITING")
+            .await,
+        Some(MockCallState::Rejected)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        relay
+            .hooks
+            .lock()
+            .await
+            .iter()
+            .all(|h| h["type"] != "call.incoming")
+    );
+    let (_, list) = relay.get(&relay.place_path()).await;
+    let calls = list["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["call_id"], call_id.as_str());
+}
+
+#[tokio::test]
+async fn incoming_call_while_placing_is_rejected() {
+    let relay = Relay::start(true).await;
+    relay.engine.set_place_delay(Duration::from_millis(400));
+    let placing = relay.place(CALLEE);
+    let ringing = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relay.ring("CALL-RACE").await;
+    };
+    let ((status, body), ()) = tokio::join!(placing, ringing);
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        relay
+            .engine
+            .call_state(&relay.session_id, "CALL-RACE")
+            .await,
+        Some(MockCallState::Rejected)
+    );
+    assert!(
+        relay
+            .hooks
+            .lock()
+            .await
+            .iter()
+            .all(|h| h["type"] != "call.incoming")
+    );
+}
+
+#[tokio::test]
+async fn session_closing_while_placing_ends_the_new_call() {
+    let relay = Relay::start(true).await;
+    relay.engine.set_place_delay(Duration::from_millis(400));
+    let placing = relay.place(CALLEE);
+    let logout = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relay
+            .post(&format!("/v1/sessions/{}/logout", relay.session_id))
+            .await
+    };
+    let ((status, body), (logout_status, _)) = tokio::join!(placing, logout);
+    assert!(logout_status.is_success(), "{logout_status}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let placed = relay.engine.placed_calls.read().await.clone();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(
+        relay
+            .engine
+            .call_state(&relay.session_id, &placed[0].2)
+            .await,
+        Some(MockCallState::Ended),
+        "the call that went out was hung up"
+    );
+    let (_, list) = relay.get(&relay.place_path()).await;
+    assert!(list["calls"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn answered_outgoing_call_without_audio_socket_ends_with_error() {
+    let relay = Relay::start(true).await;
+    relay.calls.set_outgoing_ws_wait(Duration::from_millis(300));
+    let call_id = relay.place_ok().await;
+    // Ringing longer than the grace does not end the call: the grace starts on answer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    relay.wait_listed(&call_id, "calling").await;
+    relay
+        .engine
+        .simulate_call_answered(&relay.session_id, &call_id)
+        .await;
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "error");
     assert_eq!(
         relay.engine.call_state(&relay.session_id, &call_id).await,
         Some(MockCallState::Ended)

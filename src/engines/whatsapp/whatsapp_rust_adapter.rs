@@ -192,9 +192,10 @@ async fn resolve_recipient_jid(
     Ok(primary)
 }
 
-/// Resolves a phone number (digits) to the JID to ring, strictly: a number without a WhatsApp
-/// account is `NotOnWhatsApp`, and a failed lookup is an error rather than a guess. Prefers the
-/// LID when the lookup returns one, which is what calls are addressed to.
+/// Resolves a phone number (digits) to the JID to ring, strictly: only the exact number given
+/// (no 9th-digit or other variants, so a call never reaches someone else), a number without a
+/// WhatsApp account is `NotOnWhatsApp`, and a failed lookup is an error rather than a guess.
+/// Prefers the LID when the lookup returns one, which is what calls are addressed to.
 async fn resolve_call_peer(
     client: &Arc<whatsapp_rust::Client>,
     to: &str,
@@ -205,13 +206,12 @@ async fn resolve_call_peer(
             "expected a phone number as digits".into(),
         ));
     }
-    let primary = Jid::pn(&digits);
-    let candidates = phone_candidates(&primary);
+    let exact = [Jid::pn(&digits)];
     let results = client
         .contacts()
-        .is_on_whatsapp(&candidates)
+        .is_on_whatsapp(&exact)
         .await
-        .map_err(|e| EngineError::Protocol(format!("is_on_whatsapp failed: {e}")))?;
+        .map_err(|_| EngineError::Protocol("WhatsApp number lookup failed".into()))?;
     let found = results
         .into_iter()
         .find(|r| r.is_registered)
@@ -1142,13 +1142,6 @@ impl WhatsAppEngine for WhatsAppRustEngine {
         let (_, calls) = self.session_calls(session_id).await?;
         let peer = resolve_call_peer(&client, to).await?;
         calls.place(&client, &peer, audio).await
-    }
-
-    async fn outgoing_call_busy(&self, session_id: &str, call_id: &str) -> bool {
-        match self.session_calls(session_id).await {
-            Ok((_, calls)) => calls.outgoing_busy(call_id),
-            Err(_) => false,
-        }
     }
 
     async fn get_group_info(

@@ -29,6 +29,21 @@ pub enum EngineError {
     NotOnWhatsApp(String),
 }
 
+impl EngineError {
+    /// A short name for logs, without the message (which may carry a JID or number).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SessionNotFound(_) => "session_not_found",
+            Self::NotConnected(_) => "not_connected",
+            Self::InvalidRecipient(_) => "invalid_recipient",
+            Self::Media(_) => "media",
+            Self::Protocol(_) => "protocol",
+            Self::CallEnded(_) => "call_ended",
+            Self::NotOnWhatsApp(_) => "not_on_whatsapp",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionConnectionState {
@@ -244,7 +259,9 @@ pub enum CallEndReason {
     SessionClosed,
     /// An outgoing call rang out: nobody answered before the relay gave up.
     NoAnswer,
-    /// An outgoing call reached a callee who is on another call.
+    /// An outgoing call reached a callee who is on another call. Reserved: whatsapp-rust 0.8
+    /// reports `busy` per callee device and does not expose how many devices ring, so the relay
+    /// cannot tell a busy callee from one busy companion device and reports `no_answer` instead.
     Busy,
     /// An outgoing call could not be set up (offer or media failed before an answer).
     Failed,
@@ -612,10 +629,5 @@ pub trait WhatsAppEngine: Send + Sync {
         Err(EngineError::Protocol(
             "calls are not supported by this engine".into(),
         ))
-    }
-
-    /// Whether a device of the callee of a still-ringing outgoing call said it is on another call.
-    async fn outgoing_call_busy(&self, _session_id: &str, _call_id: &str) -> bool {
-        false
     }
 }
