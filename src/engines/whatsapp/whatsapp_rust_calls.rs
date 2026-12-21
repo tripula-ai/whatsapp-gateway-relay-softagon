@@ -1,8 +1,20 @@
-//! Incoming 1:1 voice calls on a whatsapp-rust session.
+//! 1:1 voice calls on a whatsapp-rust session, incoming and outgoing.
 //!
 //! Keeps, per session, the offers still ringing (whatsapp-rust needs the original
-//! `IncomingCall` to answer or decline) and the handles of answered calls, and turns the
-//! library's call events into `EngineEvent::CallIncoming` / `EngineEvent::CallEnded`.
+//! `IncomingCall` to answer or decline), the handles of answered calls and of calls we placed,
+//! and turns the library's call events into `EngineEvent::CallIncoming` /
+//! `EngineEvent::CallAnswered` / `EngineEvent::CallEnded`.
+//!
+//! Outgoing calls, as whatsapp-rust 0.8 signals them:
+//! - answered: `CallEvent::MediaConnected` on the handle's event queue (the callee's `<accept>`
+//!   was verified, receive keys installed and the relay allocated);
+//! - declined: a `<reject>` stanza (`Event::IncomingCall` with `CallAction::Reject`) without a
+//!   reason. `busy` / `enc` rejects are per device and the other devices keep ringing;
+//! - hung up / gave up: a `<terminate>` stanza (`CallAction::Terminate`);
+//! - media failure: `RelayAllocateFailed` / `RelayAllocateTimedOut` / `MediaSetupFailed` /
+//!   `RelayReconnectTimedOut`.
+//!
+//! The library has no ring timeout of its own; the call manager gives up after 45 s.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +24,7 @@ use std::time::Duration;
 use chrono::Utc;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use whatsapp_rust::Jid;
 use whatsapp_rust::voip::{CallEvent, CallHandle, CallTermination};
 use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 use whatsapp_rust::wacore::types::events::Event;
@@ -26,6 +39,20 @@ const ENDED_GRACE: Duration = Duration::from_millis(500);
 
 const TERMINATE_ACCEPTED_ELSEWHERE: &str = "accepted_elsewhere";
 const TERMINATE_REJECTED_ELSEWHERE: &str = "rejected_elsewhere";
+/// `<reject reason="busy">`: that callee device is on another call.
+const REJECT_BUSY: &str = "busy";
+/// `<reject reason="enc">`: that callee device could not decrypt the offer.
+const REJECT_ENC: &str = "enc";
+
+/// A call this session placed.
+#[derive(Clone)]
+struct OutgoingSlot {
+    handle: CallHandle,
+    /// Set on `MediaConnected`: the callee picked up.
+    answered: Arc<AtomicBool>,
+    /// A callee device rejected with `busy`.
+    busy: Arc<AtomicBool>,
+}
 
 enum CallSlot {
     Ringing(Box<IncomingCall>),
@@ -33,6 +60,7 @@ enum CallSlot {
     /// to the caller of `accept` instead of as a separate event.
     Answering(Option<CallEndReason>),
     Active(CallHandle),
+    Outgoing(OutgoingSlot),
 }
 
 /// The call state of one session.
@@ -155,6 +183,13 @@ impl SessionCalls {
                     let mut slots = self.slots();
                     match slots.get_mut(call_id) {
                         None => return,
+                        Some(CallSlot::Outgoing(out)) => {
+                            if out.answered.load(Ordering::Acquire) {
+                                CallEndReason::HangupRemote
+                            } else {
+                                CallEndReason::NoAnswer
+                            }
+                        }
                         Some(CallSlot::Answering(ended)) => {
                             *ended = Some(if elsewhere {
                                 CallEndReason::EndedElsewhere
@@ -171,8 +206,132 @@ impl SessionCalls {
                 self.slots().remove(call_id);
                 self.emit_ended(call_id, reason).await;
             }
+            CallAction::Reject {
+                call_id, reason, ..
+            } => self.on_outgoing_reject(call_id, reason.as_deref()).await,
             _ => {}
         }
+    }
+
+    /// The callee (one of its devices) declined a call we placed.
+    async fn on_outgoing_reject(&self, call_id: &str, reason: Option<&str>) {
+        let ended = {
+            let mut slots = self.slots();
+            let Some(CallSlot::Outgoing(out)) = slots.get(call_id) else {
+                return;
+            };
+            match reason {
+                // Per device: the callee's other devices keep ringing (the library keeps the call).
+                Some(REJECT_BUSY) => {
+                    out.busy.store(true, Ordering::Release);
+                    false
+                }
+                Some(REJECT_ENC) => false,
+                _ => slots.remove(call_id).is_some(),
+            }
+        };
+        if ended {
+            info!(session_id = %self.session_id, call_id, "outgoing call declined");
+            self.emit_ended(call_id, CallEndReason::Rejected).await;
+        }
+    }
+
+    /// Place a 1:1 voice call to `peer` and wire its audio. Returns the call id.
+    pub(super) async fn place(
+        &self,
+        client: &whatsapp_rust::Client,
+        peer: &Jid,
+        audio: CallAudioPorts,
+    ) -> Result<String, EngineError> {
+        if !self.enabled {
+            return Err(EngineError::Protocol("calls are disabled".into()));
+        }
+        // Opus, as when answering: the library offers this single profile to the callee.
+        let handle = client
+            .voip()
+            .call(peer)
+            .audio_opus(audio.outbound, audio.inbound)
+            .start()
+            .await
+            .map_err(|e| match e {
+                whatsapp_rust::CallError::NoDevices => {
+                    EngineError::NotOnWhatsApp("the number has no WhatsApp devices".into())
+                }
+                other => EngineError::Protocol(format!("failed to place call: {other}")),
+            })?;
+        let call_id = handle.call_id().to_string();
+        let slot = OutgoingSlot {
+            handle: handle.clone(),
+            answered: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
+        };
+        self.slots()
+            .insert(call_id.clone(), CallSlot::Outgoing(slot.clone()));
+        info!(session_id = %self.session_id, call_id, "placed call");
+        self.spawn_outgoing_watch(call_id.clone(), slot);
+        Ok(call_id)
+    }
+
+    fn spawn_outgoing_watch(&self, call_id: String, slot: OutgoingSlot) {
+        let media_failed = Arc::new(AtomicBool::new(false));
+        if let Some(mut events) = slot.handle.take_events() {
+            let failed = Arc::clone(&media_failed);
+            let answered = Arc::clone(&slot.answered);
+            let calls = self.clone();
+            let id = call_id.clone();
+            tokio::spawn(async move {
+                while let Ok(event) = events.recv().await {
+                    match event {
+                        CallEvent::MediaConnected => {
+                            if !answered.swap(true, Ordering::AcqRel) {
+                                info!(session_id = %calls.session_id, call_id = %id, "outgoing call answered");
+                                let _ = calls
+                                    .tx
+                                    .send(EngineEvent::CallAnswered {
+                                        session_id: calls.session_id.clone(),
+                                        call_id: id.clone(),
+                                    })
+                                    .await;
+                            }
+                        }
+                        CallEvent::RelayAllocateFailed(_)
+                        | CallEvent::RelayAllocateTimedOut
+                        | CallEvent::MediaSetupFailed(_)
+                        | CallEvent::RelayReconnectTimedOut => {
+                            warn!(?event, "call media failed");
+                            failed.store(true, Ordering::Release);
+                        }
+                        other => debug!(event = ?other, "call event"),
+                    }
+                }
+            });
+        }
+        let calls = self.clone();
+        tokio::spawn(async move {
+            slot.handle.wait_ended().await;
+            tokio::time::sleep(ENDED_GRACE).await;
+            let removed = {
+                let mut slots = calls.slots();
+                match slots.get(&call_id) {
+                    Some(CallSlot::Outgoing(_)) => slots.remove(&call_id).is_some(),
+                    _ => false,
+                }
+            };
+            if removed {
+                let answered = slot.answered.load(Ordering::Acquire);
+                let failed = media_failed.load(Ordering::Acquire);
+                let reason = outgoing_end_reason(answered, failed);
+                calls.emit_ended(&call_id, reason).await;
+            }
+        });
+    }
+
+    /// Whether a callee device said it is on another call.
+    pub(super) fn outgoing_busy(&self, call_id: &str) -> bool {
+        matches!(
+            self.slots().get(call_id),
+            Some(CallSlot::Outgoing(out)) if out.busy.load(Ordering::Acquire)
+        )
     }
 
     async fn end_ringing(&self, call_id: &str, reason: CallEndReason) {
@@ -321,7 +480,8 @@ impl SessionCalls {
         let slot = self.slots().remove(call_id);
         match slot {
             None | Some(CallSlot::Answering(_)) => Ok(()),
-            Some(CallSlot::Active(handle)) => {
+            Some(CallSlot::Active(handle))
+            | Some(CallSlot::Outgoing(OutgoingSlot { handle, .. })) => {
                 match handle.terminate().await {
                     CallTermination::PeerNotified | CallTermination::AlreadyEnded => {}
                     other => {
@@ -342,6 +502,18 @@ impl SessionCalls {
     }
 }
 
+/// Why a placed call ended when no stanza said so: the library tore it down on its own.
+/// Before an answer that is a decline we did not see as a stanza (or failed media); after,
+/// the callee went away (or the media did).
+fn outgoing_end_reason(answered: bool, media_failed: bool) -> CallEndReason {
+    match (answered, media_failed) {
+        (true, true) => CallEndReason::Error,
+        (true, false) => CallEndReason::HangupRemote,
+        (false, true) => CallEndReason::Failed,
+        (false, false) => CallEndReason::Rejected,
+    }
+}
+
 /// Digits of a phone-number JID (`5511999990001@s.whatsapp.net`, device suffix allowed).
 fn phone_digits(jid: &str) -> Option<String> {
     let (user, server) = jid.split_once('@')?;
@@ -355,7 +527,18 @@ fn phone_digits(jid: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::phone_digits;
+    use super::{CallEndReason, outgoing_end_reason, phone_digits};
+
+    #[test]
+    fn outgoing_calls_ended_by_the_library_get_a_reason() {
+        assert_eq!(outgoing_end_reason(false, false), CallEndReason::Rejected);
+        assert_eq!(outgoing_end_reason(false, true), CallEndReason::Failed);
+        assert_eq!(
+            outgoing_end_reason(true, false),
+            CallEndReason::HangupRemote
+        );
+        assert_eq!(outgoing_end_reason(true, true), CallEndReason::Error);
+    }
 
     #[test]
     fn phone_digits_only_for_phone_number_jids() {

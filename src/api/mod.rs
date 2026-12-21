@@ -149,7 +149,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/sessions/{session_id}/calls",
-            get(routes::calls::list_calls),
+            get(routes::calls::list_calls).post(routes::calls::place_call),
         )
         .route(
             "/v1/sessions/{session_id}/calls/{call_id}/accept",

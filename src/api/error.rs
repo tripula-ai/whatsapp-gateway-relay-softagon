@@ -22,8 +22,10 @@ pub enum ApiError {
     Unauthorized(String),
     NotFound(String),
     Conflict(String),
+    Unprocessable(String),
     TooManyRequests(String),
     ServiceUnavailable(String),
+    BadGateway(String),
     Internal(String),
 }
 
@@ -34,10 +36,12 @@ impl IntoResponse for ApiError {
             Self::Unauthorized(m) => (StatusCode::UNAUTHORIZED, "unauthorized", m),
             Self::NotFound(m) => (StatusCode::NOT_FOUND, "not_found", m),
             Self::Conflict(m) => (StatusCode::CONFLICT, "conflict", m),
+            Self::Unprocessable(m) => (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable", m),
             Self::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", m),
             Self::ServiceUnavailable(m) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", m)
             }
+            Self::BadGateway(m) => (StatusCode::BAD_GATEWAY, "engine_error", m),
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", m),
         };
         (
@@ -98,7 +102,28 @@ impl From<CallError> for ApiError {
             CallError::Disabled => Self::NotFound(value.to_string()),
             CallError::NotFound(m) => Self::NotFound(format!("call not found: {m}")),
             CallError::Conflict(m) => Self::Conflict(m),
+            CallError::InvalidNumber(_) => Self::BadRequest(value.to_string()),
             CallError::Engine(e) => SessionError::Engine(e).into(),
+        }
+    }
+}
+
+impl ApiError {
+    /// Status codes of `POST /v1/sessions/{id}/calls` (placing a call): 400 bad number,
+    /// 404 unknown session, 409 a call already on the session, 422 calls disabled or the
+    /// number is not on WhatsApp, 502 anything the engine failed at.
+    pub fn from_place_call(value: CallError) -> Self {
+        match value {
+            CallError::Disabled => Self::Unprocessable(value.to_string()),
+            CallError::InvalidNumber(_) => Self::BadRequest(value.to_string()),
+            CallError::NotFound(m) => Self::NotFound(m),
+            CallError::Conflict(m) => Self::Conflict(m),
+            CallError::Engine(EngineError::NotOnWhatsApp(m)) => {
+                Self::Unprocessable(format!("not on WhatsApp: {m}"))
+            }
+            CallError::Engine(EngineError::InvalidRecipient(m)) => Self::BadRequest(m),
+            CallError::Engine(EngineError::SessionNotFound(m)) => Self::NotFound(m),
+            CallError::Engine(e) => Self::BadGateway(e.to_string()),
         }
     }
 }

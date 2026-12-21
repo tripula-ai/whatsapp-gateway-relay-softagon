@@ -1323,6 +1323,12 @@ impl SessionManager {
             EngineEvent::CallIncoming { session_id, call } => {
                 self.calls.on_incoming(&session_id, call).await;
             }
+            EngineEvent::CallAnswered {
+                session_id,
+                call_id,
+            } => {
+                self.calls.on_engine_answered(&session_id, &call_id).await;
+            }
             EngineEvent::CallEnded {
                 session_id,
                 call_id,

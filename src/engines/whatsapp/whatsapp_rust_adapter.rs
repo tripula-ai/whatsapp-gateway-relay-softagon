@@ -175,6 +175,53 @@ async fn resolve_recipient_jid(
         return Ok(primary);
     }
 
+    let candidates = phone_candidates(&primary);
+    match client.contacts().is_on_whatsapp(&candidates).await {
+        Ok(results) => {
+            if let Some(found) = results.into_iter().find(|r| r.is_registered) {
+                let resolved = found.pn_jid.unwrap_or(found.jid);
+                debug!(requested = %primary, resolved = %resolved, "resolved recipient JID");
+                return Ok(resolved);
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "is_on_whatsapp lookup failed; falling back to primary JID");
+        }
+    }
+
+    Ok(primary)
+}
+
+/// Resolves a phone number (digits) to the JID to ring, strictly: a number without a WhatsApp
+/// account is `NotOnWhatsApp`, and a failed lookup is an error rather than a guess. Prefers the
+/// LID when the lookup returns one, which is what calls are addressed to.
+async fn resolve_call_peer(
+    client: &Arc<whatsapp_rust::Client>,
+    to: &str,
+) -> Result<Jid, EngineError> {
+    let digits: String = to.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() != to.trim().len() {
+        return Err(EngineError::InvalidRecipient(
+            "expected a phone number as digits".into(),
+        ));
+    }
+    let primary = Jid::pn(&digits);
+    let candidates = phone_candidates(&primary);
+    let results = client
+        .contacts()
+        .is_on_whatsapp(&candidates)
+        .await
+        .map_err(|e| EngineError::Protocol(format!("is_on_whatsapp failed: {e}")))?;
+    let found = results
+        .into_iter()
+        .find(|r| r.is_registered)
+        .ok_or_else(|| EngineError::NotOnWhatsApp("the number has no WhatsApp account".into()))?;
+    Ok(found.lid.unwrap_or(found.jid))
+}
+
+/// The phone-number JIDs a number may be registered under: itself plus the Brazilian 9th-digit,
+/// Mexican `521` and Argentinian `549` variants.
+fn phone_candidates(primary: &Jid) -> Vec<Jid> {
     let digits = primary.user.to_string();
     let mut candidates = vec![primary.clone()];
 
@@ -212,21 +259,7 @@ async fn resolve_recipient_jid(
             candidates.push(alt);
         }
     }
-
-    match client.contacts().is_on_whatsapp(&candidates).await {
-        Ok(results) => {
-            if let Some(found) = results.into_iter().find(|r| r.is_registered) {
-                let resolved = found.pn_jid.unwrap_or(found.jid);
-                debug!(requested = %primary, resolved = %resolved, "resolved recipient JID");
-                return Ok(resolved);
-            }
-        }
-        Err(err) => {
-            warn!(error = %err, "is_on_whatsapp lookup failed; falling back to primary JID");
-        }
-    }
-
-    Ok(primary)
+    candidates
 }
 
 #[async_trait]
@@ -1097,6 +1130,25 @@ impl WhatsAppEngine for WhatsAppRustEngine {
     async fn end_call(&self, session_id: &str, call_id: &str) -> Result<(), EngineError> {
         let (client, calls) = self.session_calls(session_id).await?;
         calls.end(Some(&client), call_id).await
+    }
+
+    async fn place_call(
+        &self,
+        session_id: &str,
+        to: &str,
+        audio: CallAudioPorts,
+    ) -> Result<String, EngineError> {
+        let client = self.connected_client(session_id).await?;
+        let (_, calls) = self.session_calls(session_id).await?;
+        let peer = resolve_call_peer(&client, to).await?;
+        calls.place(&client, &peer, audio).await
+    }
+
+    async fn outgoing_call_busy(&self, session_id: &str, call_id: &str) -> bool {
+        match self.session_calls(session_id).await {
+            Ok((_, calls)) => calls.outgoing_busy(call_id),
+            Err(_) => false,
+        }
     }
 
     async fn get_group_info(
