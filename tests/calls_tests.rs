@@ -1,4 +1,5 @@
-//! Incoming voice calls against the mock engine: webhooks, REST routes and the audio WebSocket.
+//! Voice calls (incoming and outgoing) against the mock engine: webhooks, REST routes and the
+//! audio WebSocket.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -92,6 +93,7 @@ struct Relay {
     _dir: TempDir,
     addr: SocketAddr,
     engine: Arc<MockWhatsAppEngine>,
+    calls: Arc<CallManager>,
     http: reqwest::Client,
     hooks: Hooks,
     session_id: String,
@@ -162,7 +164,11 @@ impl Relay {
                 None,
                 None,
                 None,
-                vec!["call.incoming".into(), "call.ended".into()],
+                vec![
+                    "call.incoming".into(),
+                    "call.answered".into(),
+                    "call.ended".into(),
+                ],
                 true,
                 None,
             )
@@ -174,6 +180,7 @@ impl Relay {
             .simulate_connected(&session.id, "5511999999999", "5511999999999@s.whatsapp.net")
             .await;
 
+        let calls = sessions.calls().clone();
         let state = AppState {
             config,
             db: db.clone(),
@@ -194,6 +201,7 @@ impl Relay {
             _dir: dir,
             addr,
             engine,
+            calls,
             http: reqwest::Client::new(),
             hooks,
             session_id: session.id,
@@ -805,5 +813,477 @@ async fn logout_ends_calls_with_session_closed() {
     assert_eq!(
         notice,
         Some(json!({"type": "ended", "reason": "session_closed"}))
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Outgoing calls
+// ---------------------------------------------------------------------------------------------
+
+const CALLEE: &str = "5511988887777";
+
+impl Relay {
+    fn place_path(&self) -> String {
+        format!("/v1/sessions/{}/calls", self.session_id)
+    }
+
+    async fn post_json(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let resp = self
+            .http
+            .post(self.url(path))
+            .bearer_auth(API_KEY)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+        (status, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn place(&self, to: &str) -> (StatusCode, Value) {
+        self.post_json(&self.place_path(), json!({ "to": to }))
+            .await
+    }
+
+    /// Place a call to `CALLEE` and return its id.
+    async fn place_ok(&self) -> String {
+        let (status, body) = self.place(CALLEE).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["call_id"].as_str().unwrap().to_string()
+    }
+}
+
+/// Read text frames until the socket closes; return the last one as JSON.
+async fn last_notice(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Option<Value> {
+    let mut notice = None;
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+        match msg {
+            Message::Text(text) => notice = Some(serde_json::from_str::<Value>(&text).unwrap()),
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    notice
+}
+
+#[tokio::test]
+async fn placing_a_call_validates_the_request() {
+    let off = Relay::start(false).await;
+    let (status, body) = off.place(CALLEE).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(off.engine.placed_calls.read().await.is_empty());
+
+    let relay = Relay::start(true).await;
+    for bad in ["+5511988887777", "55 11 98888-7777", "1234567", "abc", ""] {
+        let (status, body) = relay.place(bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+        assert_eq!(body["error"], "bad_request");
+    }
+
+    let (status, _) = relay
+        .post_json("/v1/sessions/nope/calls", json!({ "to": CALLEE }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    relay.engine.mark_not_on_whatsapp("5511900000000");
+    let (status, body) = relay.place("5511900000000").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    let unauthenticated = relay
+        .http
+        .post(relay.url(&relay.place_path()))
+        .json(&json!({ "to": CALLEE }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status().as_u16(), 401);
+
+    assert!(relay.engine.placed_calls.read().await.is_empty());
+    let (_, list) = relay.get(&relay.place_path()).await;
+    assert!(list["calls"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn outgoing_call_is_answered_streams_audio_both_ways_and_ends() {
+    let relay = Relay::start(true).await;
+    let (status, body) = relay.place(CALLEE).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["to"], CALLEE);
+    assert_eq!(body["direction"], "outgoing");
+    let call_id = body["call_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        relay.engine.placed_calls.read().await.as_slice(),
+        &[(
+            relay.session_id.clone(),
+            CALLEE.to_string(),
+            call_id.clone()
+        )]
+    );
+
+    let (_, list) = relay.get(&relay.place_path()).await;
+    let listed = &list["calls"][0];
+    assert_eq!(listed["call_id"], call_id.as_str());
+    assert_eq!(listed["direction"], "outgoing");
+    assert_eq!(listed["state"], "calling");
+    assert_eq!(listed["to"], CALLEE);
+    assert!(listed.get("from").is_none());
+
+    // One call per session.
+    let (status, _) = relay.place("5511977776666").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // Accept/reject are for incoming calls.
+    let (status, _) = relay.post(&relay.calls_path(&call_id, "reject")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = relay.post(&relay.calls_path(&call_id, "accept")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The app may open the audio socket while it still rings: it stays quiet and agent audio
+    // sent now is dropped.
+    let mut ws = relay.connect_audio(&call_id).await;
+    let audio = relay
+        .engine
+        .call_audio(&relay.session_id, &call_id)
+        .await
+        .expect("engine got audio ports");
+    ws.send(Message::Binary(pcm(900, FRAME_SAMPLES * 3).into()))
+        .await
+        .unwrap();
+    for _ in 0..6 {
+        assert!(next_frame(&audio.to_caller).await.iter().all(|s| *s == 0));
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "nothing is sent before the answer"
+    );
+
+    relay
+        .engine
+        .simulate_call_answered(&relay.session_id, &call_id)
+        .await;
+    let hook = relay.wait_hook("call.answered", &call_id).await;
+    let data = &hook["data"];
+    assert_eq!(data["session_id"], relay.session_id.as_str());
+    assert_eq!(data["to"], CALLEE);
+    assert!(data["at"].is_string());
+    assert_eq!(hook["session_id"], relay.session_id.as_str());
+    assert!(hook["id"].is_string() && hook["timestamp"].is_string());
+    relay.wait_listed(&call_id, "active").await;
+
+    ws.send(Message::Binary(pcm(1000, FRAME_SAMPLES).into()))
+        .await
+        .unwrap();
+    let mut heard = false;
+    for _ in 0..20 {
+        if next_frame(&audio.to_caller)
+            .await
+            .iter()
+            .all(|s| *s == 1000)
+        {
+            heard = true;
+            break;
+        }
+    }
+    assert!(heard, "agent audio reached the callee after the answer");
+
+    audio
+        .from_caller
+        .send(vec![7; FRAME_SAMPLES])
+        .await
+        .unwrap();
+    let received = loop {
+        match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            Ok(Some(Ok(Message::Binary(b)))) => break b,
+            Ok(Some(Ok(_))) => continue,
+            other => panic!("expected callee audio, got {other:?}"),
+        }
+    };
+    assert_eq!(&received[..2], &7i16.to_le_bytes());
+
+    let (status, body) = relay.post(&relay.calls_path(&call_id, "end")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        last_notice(&mut ws).await,
+        Some(json!({"type": "ended", "reason": "hangup_local"}))
+    );
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "hangup_local");
+    assert_eq!(hook["data"]["direction"], "outgoing");
+    assert_eq!(hook["data"]["to"], CALLEE);
+    assert!(hook["data"]["duration_ms"].is_u64());
+    assert_eq!(
+        relay.engine.call_state(&relay.session_id, &call_id).await,
+        Some(MockCallState::Ended)
+    );
+
+    // The session is free again.
+    relay.place_ok().await;
+}
+
+#[tokio::test]
+async fn audio_socket_opened_on_answer_works_too() {
+    let relay = Relay::start(true).await;
+    let call_id = relay.place_ok().await;
+    relay
+        .engine
+        .simulate_call_answered(&relay.session_id, &call_id)
+        .await;
+    relay.wait_hook("call.answered", &call_id).await;
+    let mut ws = relay.connect_audio(&call_id).await;
+    let audio = relay
+        .engine
+        .call_audio(&relay.session_id, &call_id)
+        .await
+        .unwrap();
+    ws.send(Message::Binary(pcm(1200, FRAME_SAMPLES).into()))
+        .await
+        .unwrap();
+    let mut heard = false;
+    for _ in 0..20 {
+        if next_frame(&audio.to_caller)
+            .await
+            .iter()
+            .all(|s| *s == 1200)
+        {
+            heard = true;
+            break;
+        }
+    }
+    assert!(heard);
+
+    relay
+        .engine
+        .simulate_call_ended(&relay.session_id, &call_id, CallEndReason::HangupRemote)
+        .await;
+    assert_eq!(
+        last_notice(&mut ws).await,
+        Some(json!({"type": "ended", "reason": "hangup_remote"}))
+    );
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "hangup_remote");
+    assert_eq!(hook["data"]["direction"], "outgoing");
+}
+
+#[tokio::test]
+async fn outgoing_calls_that_never_connect_report_why() {
+    let relay = Relay::start(true).await;
+
+    // Declined by the callee.
+    let call_id = relay.place_ok().await;
+    let mut ws = relay.connect_audio(&call_id).await;
+    relay
+        .engine
+        .simulate_call_ended(&relay.session_id, &call_id, CallEndReason::Rejected)
+        .await;
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "rejected");
+    assert_eq!(hook["data"]["duration_ms"], 0);
+    assert_eq!(hook["data"]["direction"], "outgoing");
+    assert_eq!(
+        last_notice(&mut ws).await,
+        Some(json!({"type": "ended", "reason": "rejected"}))
+    );
+    assert!(
+        relay
+            .hooks
+            .lock()
+            .await
+            .iter()
+            .all(|h| h["type"] != "call.answered")
+    );
+
+    // The app gives up while it rings.
+    let call_id = relay.place_ok().await;
+    let (status, _) = relay.post(&relay.calls_path(&call_id, "end")).await;
+    assert_eq!(status, StatusCode::OK);
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "hangup_local");
+    assert_eq!(hook["data"]["duration_ms"], 0);
+    assert_eq!(
+        relay.engine.call_state(&relay.session_id, &call_id).await,
+        Some(MockCallState::Ended)
+    );
+
+    // Rings out.
+    relay.calls.set_ring_timeout(Duration::from_millis(200));
+    let call_id = relay.place_ok().await;
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "no_answer");
+    assert_eq!(hook["data"]["duration_ms"], 0);
+    assert_eq!(
+        relay.engine.call_state(&relay.session_id, &call_id).await,
+        Some(MockCallState::Ended),
+        "the relay stopped the ringing"
+    );
+
+    // An answer that arrives after the ring timeout changes nothing.
+    relay
+        .engine
+        .simulate_call_answered(&relay.session_id, &call_id)
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        relay
+            .hooks
+            .lock()
+            .await
+            .iter()
+            .all(|h| h["type"] != "call.answered")
+    );
+    let (_, list) = relay.get(&relay.place_path()).await;
+    assert!(list["calls"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn one_call_per_session_in_either_direction() {
+    let relay = Relay::start(true).await;
+    relay.ring("CALL-IN").await;
+    relay.wait_listed("CALL-IN", "ringing").await;
+    let (status, _) = relay.place(CALLEE).await;
+    assert_eq!(status, StatusCode::CONFLICT, "an incoming call is on");
+    let (status, _) = relay.post(&relay.calls_path("CALL-IN", "reject")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (a, b) = tokio::join!(relay.place(CALLEE), relay.place("5511977776666"));
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    assert_eq!(relay.engine.placed_calls.read().await.len(), 1);
+}
+
+#[tokio::test]
+async fn logout_ends_a_ringing_outgoing_call() {
+    let relay = Relay::start(true).await;
+    let call_id = relay.place_ok().await;
+    let (status, _) = relay
+        .post(&format!("/v1/sessions/{}/logout", relay.session_id))
+        .await;
+    assert!(status.is_success(), "{status}");
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "session_closed");
+    assert_eq!(hook["data"]["duration_ms"], 0);
+    assert_eq!(
+        relay.engine.call_state(&relay.session_id, &call_id).await,
+        Some(MockCallState::Ended)
+    );
+}
+
+#[tokio::test]
+async fn incoming_call_during_an_outgoing_call_is_rejected() {
+    let relay = Relay::start(true).await;
+    let call_id = relay.place_ok().await;
+    relay.ring("CALL-WAITING").await;
+    for _ in 0..100 {
+        if relay
+            .engine
+            .call_state(&relay.session_id, "CALL-WAITING")
+            .await
+            == Some(MockCallState::Rejected)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        relay
+            .engine
+            .call_state(&relay.session_id, "CALL-WAITING")
+            .await,
+        Some(MockCallState::Rejected)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        relay
+            .hooks
+            .lock()
+            .await
+            .iter()
+            .all(|h| h["type"] != "call.incoming")
+    );
+    let (_, list) = relay.get(&relay.place_path()).await;
+    let calls = list["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["call_id"], call_id.as_str());
+}
+
+#[tokio::test]
+async fn incoming_call_while_placing_is_rejected() {
+    let relay = Relay::start(true).await;
+    relay.engine.set_place_delay(Duration::from_millis(400));
+    let placing = relay.place(CALLEE);
+    let ringing = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relay.ring("CALL-RACE").await;
+    };
+    let ((status, body), ()) = tokio::join!(placing, ringing);
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        relay
+            .engine
+            .call_state(&relay.session_id, "CALL-RACE")
+            .await,
+        Some(MockCallState::Rejected)
+    );
+    assert!(
+        relay
+            .hooks
+            .lock()
+            .await
+            .iter()
+            .all(|h| h["type"] != "call.incoming")
+    );
+}
+
+#[tokio::test]
+async fn session_closing_while_placing_ends_the_new_call() {
+    let relay = Relay::start(true).await;
+    relay.engine.set_place_delay(Duration::from_millis(400));
+    let placing = relay.place(CALLEE);
+    let logout = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        relay
+            .post(&format!("/v1/sessions/{}/logout", relay.session_id))
+            .await
+    };
+    let ((status, body), (logout_status, _)) = tokio::join!(placing, logout);
+    assert!(logout_status.is_success(), "{logout_status}");
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let placed = relay.engine.placed_calls.read().await.clone();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(
+        relay
+            .engine
+            .call_state(&relay.session_id, &placed[0].2)
+            .await,
+        Some(MockCallState::Ended),
+        "the call that went out was hung up"
+    );
+    let (_, list) = relay.get(&relay.place_path()).await;
+    assert!(list["calls"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn answered_outgoing_call_without_audio_socket_ends_with_error() {
+    let relay = Relay::start(true).await;
+    relay.calls.set_outgoing_ws_wait(Duration::from_millis(300));
+    let call_id = relay.place_ok().await;
+    // Ringing longer than the grace does not end the call: the grace starts on answer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    relay.wait_listed(&call_id, "calling").await;
+    relay
+        .engine
+        .simulate_call_answered(&relay.session_id, &call_id)
+        .await;
+    let hook = relay.wait_hook("call.ended", &call_id).await;
+    assert_eq!(hook["data"]["reason"], "error");
+    assert_eq!(
+        relay.engine.call_state(&relay.session_id, &call_id).await,
+        Some(MockCallState::Ended)
     );
 }

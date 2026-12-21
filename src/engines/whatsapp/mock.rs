@@ -22,6 +22,8 @@ struct MockSessionState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MockCallState {
     Ringing,
+    /// An outgoing call ringing the callee.
+    Calling,
     Active,
     Rejected,
     Ended,
@@ -48,6 +50,11 @@ pub struct MockWhatsAppEngine {
     calls: MockCallMap,
     accept_delay: Arc<std::sync::Mutex<std::time::Duration>>,
     hangup_during_accept: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    not_on_whatsapp: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    next_outgoing: Arc<std::sync::atomic::AtomicU64>,
+    place_delay: Arc<std::sync::Mutex<std::time::Duration>>,
+    /// Outgoing calls placed: (session id, number, call id).
+    pub placed_calls: Arc<RwLock<Vec<(String, String, String)>>>,
     pub sent_texts: Arc<RwLock<Vec<(String, SendTextParams)>>>,
     pub sent_media: Arc<RwLock<Vec<(String, SendMediaParams)>>>,
 }
@@ -159,6 +166,58 @@ impl MockWhatsAppEngine {
             .lock()
             .unwrap()
             .insert(call_id.to_string());
+    }
+
+    /// Make every later `place_call` take this long after the offer is "sent".
+    pub fn set_place_delay(&self, delay: std::time::Duration) {
+        *self.place_delay.lock().unwrap() = delay;
+    }
+
+    /// Calls to this number fail as "not on WhatsApp".
+    pub fn mark_not_on_whatsapp(&self, phone: &str) {
+        self.not_on_whatsapp
+            .lock()
+            .unwrap()
+            .insert(phone.to_string());
+    }
+
+    /// The callee of an outgoing call picks up.
+    pub async fn simulate_call_answered(&self, session_id: &str, call_id: &str) {
+        let _ = self
+            .transition_call_keep_audio(
+                session_id,
+                call_id,
+                MockCallState::Calling,
+                MockCallState::Active,
+            )
+            .await;
+        if let Some(tx) = self.event_tx(session_id).await {
+            let _ = tx
+                .send(EngineEvent::CallAnswered {
+                    session_id: session_id.to_string(),
+                    call_id: call_id.to_string(),
+                })
+                .await;
+        }
+    }
+
+    async fn transition_call_keep_audio(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        from: MockCallState,
+        to: MockCallState,
+    ) -> Result<(), EngineError> {
+        let mut calls = self.calls.write().await;
+        match calls.get_mut(&(session_id.to_string(), call_id.to_string())) {
+            Some(call) if call.state == from => {
+                call.state = to;
+                Ok(())
+            }
+            _ => Err(EngineError::Protocol(format!(
+                "call {call_id} is not {from:?}"
+            ))),
+        }
     }
 
     pub async fn call_state(&self, session_id: &str, call_id: &str) -> Option<MockCallState> {
@@ -467,12 +526,57 @@ impl WhatsAppEngine for MockWhatsAppEngine {
             .transition_call(
                 session_id,
                 call_id,
-                &[MockCallState::Ringing, MockCallState::Active],
+                &[
+                    MockCallState::Ringing,
+                    MockCallState::Calling,
+                    MockCallState::Active,
+                ],
                 MockCallState::Ended,
                 None,
             )
             .await;
         Ok(())
+    }
+
+    async fn place_call(
+        &self,
+        session_id: &str,
+        to: &str,
+        audio: CallAudioPorts,
+    ) -> Result<String, EngineError> {
+        if self.get_status(session_id).await? != SessionConnectionState::Connected {
+            return Err(EngineError::NotConnected(session_id.to_string()));
+        }
+        if self.not_on_whatsapp.lock().unwrap().contains(to) {
+            return Err(EngineError::NotOnWhatsApp(
+                "the number has no WhatsApp account".into(),
+            ));
+        }
+        let n = self
+            .next_outgoing
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let call_id = format!("OUT-{n}");
+        self.calls.write().await.insert(
+            (session_id.to_string(), call_id.clone()),
+            MockCall {
+                state: MockCallState::Calling,
+                audio: Some(MockCallAudio {
+                    to_caller: audio.outbound,
+                    from_caller: audio.inbound,
+                }),
+            },
+        );
+        let delay = *self.place_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.placed_calls.write().await.push((
+            session_id.to_string(),
+            to.to_string(),
+            call_id.clone(),
+        ));
+        Ok(call_id)
     }
 
     async fn resolve_contact(

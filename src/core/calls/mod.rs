@@ -1,14 +1,18 @@
-//! Incoming WhatsApp voice calls: state, webhooks and the audio bridge.
+//! WhatsApp voice calls: state, webhooks and the audio bridge.
 //!
-//! The engine reports ringing and finished calls; this manager keeps the call table, publishes
-//! `call.incoming` / `call.ended`, answers through the engine, and pairs each answered call
-//! with one audio WebSocket (see `api::routes::calls`). Audio towards the caller is paced here,
-//! one 60 ms frame at a time, with silence whenever nothing is queued.
+//! The engine reports ringing, answered and finished calls; this manager keeps the call table,
+//! publishes `call.incoming` / `call.answered` / `call.ended`, answers and places calls through
+//! the engine (see `outgoing`), and pairs each call with one audio WebSocket (see
+//! `api::routes::calls`). Audio towards the other party is paced here, one 60 ms frame at a
+//! time, with silence whenever nothing is queued.
 
 pub mod audio;
+mod outgoing;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+pub use outgoing::{PlacedCall, phone_tail, validate_phone};
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -37,6 +41,11 @@ const RECENTLY_ENDED_TTL: Duration = Duration::from_secs(120);
 const INBOUND_BUFFER_FRAMES: usize = 84;
 /// Frames between the pacer and the media engine. Small, so latency stays low.
 const OUTBOUND_BUFFER_FRAMES: usize = 3;
+/// An outgoing call nobody answers is given up after this long (reason `no_answer`).
+pub const DEFAULT_RING_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long an answered outgoing call waits for its audio WebSocket. Longer than for incoming
+/// calls: a client that opens the socket on `call.answered` pays the webhook's latency first.
+pub const DEFAULT_OUTGOING_WS_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Error)]
 pub enum CallError {
@@ -46,6 +55,8 @@ pub enum CallError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    #[error("invalid phone number: {0}")]
+    InvalidNumber(String),
     #[error("engine error: {0}")]
     Engine(#[from] EngineError),
 }
@@ -55,14 +66,36 @@ type CallKey = (String, String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallPhase {
+    /// An incoming call is ringing here.
     Ringing,
     Accepting,
     Active,
+    /// An outgoing call is ringing the callee.
+    Calling,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallDirection {
+    Incoming,
+    Outgoing,
+}
+
+impl CallDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Incoming => "incoming",
+            Self::Outgoing => "outgoing",
+        }
+    }
 }
 
 struct CallEntry {
     session_id: String,
     info: IncomingCallInfo,
+    direction: CallDirection,
+    /// Callee digits of an outgoing call.
+    to: Option<String>,
     phase: CallPhase,
     accepted_at: Option<(Instant, DateTime<Utc>)>,
     media: Option<Arc<CallMedia>>,
@@ -73,7 +106,11 @@ struct CallEntry {
 pub struct CallView {
     pub session_id: String,
     pub call_id: String,
-    pub from: String,
+    pub direction: CallDirection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
     pub from_phone: Option<String>,
     pub from_name: Option<String>,
     pub is_video: bool,
@@ -98,6 +135,10 @@ pub struct CallMedia {
     ended: watch::Sender<Option<CallEndReason>>,
     ws_conn: watch::Sender<u64>,
     next_conn: AtomicU64,
+    /// Set once the other party is on the line. Agent audio sent earlier is dropped.
+    answered: AtomicBool,
+    /// Media of a call this relay placed (longer audio-socket grace).
+    outgoing: bool,
 }
 
 impl CallMedia {
@@ -108,16 +149,36 @@ impl CallMedia {
             ended: watch::Sender::new(None),
             ws_conn: watch::Sender::new(0),
             next_conn: AtomicU64::new(0),
+            answered: AtomicBool::new(false),
+            outgoing: false,
         }
+    }
+
+    fn new_outgoing(inbound: async_channel::Receiver<Vec<i16>>) -> Self {
+        Self {
+            outgoing: true,
+            ..Self::new(inbound)
+        }
+    }
+
+    fn mark_answered(&self) {
+        self.answered.store(true, Ordering::Release);
+    }
+
+    /// Whether the other party is on the line (an outgoing call may still be ringing).
+    pub fn is_answered(&self) -> bool {
+        self.answered.load(Ordering::Acquire)
     }
 
     fn queue(&self) -> MutexGuard<'_, OutgoingQueue> {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queue agent audio (raw s16le mono 16 kHz bytes, any length).
+    /// Queue agent audio (raw s16le mono 16 kHz bytes, any length). Dropped until answered.
     pub fn push_outgoing(&self, pcm: &[u8]) {
-        self.queue().push_pcm_bytes(pcm);
+        if self.is_answered() {
+            self.queue().push_pcm_bytes(pcm);
+        }
     }
 
     /// Drop all queued agent audio (barge-in).
@@ -162,8 +223,18 @@ pub struct CallManager {
     enabled: bool,
     ws_wait: Duration,
     ringing_ttl: Duration,
+    /// Milliseconds an outgoing call may ring before it is given up.
+    ring_timeout_ms: AtomicU64,
+    /// Milliseconds an answered outgoing call waits for its audio WebSocket.
+    outgoing_ws_wait_ms: AtomicU64,
     calls: Mutex<HashMap<CallKey, CallEntry>>,
     recently_ended: Mutex<HashMap<CallKey, Instant>>,
+    /// Sessions with an outgoing call being placed (no call id yet).
+    placing: Mutex<HashSet<String>>,
+    /// Sessions closed while one of their calls was being placed: the call is ended on arrival.
+    closed_while_placing: Mutex<HashSet<String>>,
+    /// Orders call webhooks of one call: `call.answered` is never published after `call.ended`.
+    publish_order: tokio::sync::Mutex<()>,
 }
 
 fn key(session_id: &str, call_id: &str) -> CallKey {
@@ -198,13 +269,42 @@ impl CallManager {
             enabled,
             ws_wait,
             ringing_ttl,
+            ring_timeout_ms: AtomicU64::new(DEFAULT_RING_TIMEOUT.as_millis() as u64),
+            outgoing_ws_wait_ms: AtomicU64::new(DEFAULT_OUTGOING_WS_WAIT.as_millis() as u64),
             calls: Mutex::new(HashMap::new()),
             recently_ended: Mutex::new(HashMap::new()),
+            placing: Mutex::new(HashSet::new()),
+            closed_while_placing: Mutex::new(HashSet::new()),
+            publish_order: tokio::sync::Mutex::new(()),
         })
     }
 
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// How long outgoing calls placed from now on may ring (default 45 s).
+    pub fn set_ring_timeout(&self, timeout: Duration) {
+        self.ring_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn ring_timeout(&self) -> Duration {
+        Duration::from_millis(self.ring_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// How long an answered outgoing call waits for its audio WebSocket (default 20 s).
+    pub fn set_outgoing_ws_wait(&self, wait: Duration) {
+        self.outgoing_ws_wait_ms
+            .store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn ws_wait_for(&self, media: &CallMedia) -> Duration {
+        if media.outgoing {
+            Duration::from_millis(self.outgoing_ws_wait_ms.load(Ordering::Relaxed))
+        } else {
+            self.ws_wait
+        }
     }
 
     fn table(&self) -> MutexGuard<'_, HashMap<CallKey, CallEntry>> {
@@ -229,6 +329,14 @@ impl CallManager {
             debug!(session_id, call_id = %info.call_id, "offer for a call that already ended ignored");
             return;
         }
+        if self.has_outgoing_call(session_id) {
+            // One call per session: the line is busy with a call we placed (or are placing).
+            info!(session_id, call_id = %info.call_id, "incoming call rejected: an outgoing call is on");
+            if let Err(err) = self.engine.reject_call(session_id, &info.call_id).await {
+                debug!(session_id, call_id = %info.call_id, error = %err, "could not reject incoming call");
+            }
+            return;
+        }
         {
             let mut table = self.table();
             if table.contains_key(&k) {
@@ -240,6 +348,8 @@ impl CallManager {
                 CallEntry {
                     session_id: session_id.to_string(),
                     info: info.clone(),
+                    direction: CallDirection::Incoming,
+                    to: None,
                     phase: CallPhase::Ringing,
                     accepted_at: None,
                     media: None,
@@ -258,7 +368,10 @@ impl CallManager {
         if let Some(name) = info.from_name.as_ref() {
             data["from_name"] = serde_json::Value::String(name.clone());
         }
-        if let Err(err) = self.events.publish("call.incoming", session_id, data).await {
+        let order = self.publish_order.lock().await;
+        let published = self.events.publish("call.incoming", session_id, data).await;
+        drop(order);
+        if let Err(err) = published {
             warn!(session_id, error = %err, "failed to publish call.incoming");
         }
 
@@ -370,6 +483,7 @@ impl CallManager {
                 Some(entry) if same_media(entry, &media) => {
                     entry.phase = CallPhase::Active;
                     entry.accepted_at = Some((Instant::now(), Utc::now()));
+                    media.mark_answered();
                     true
                 }
                 _ => false,
@@ -397,6 +511,11 @@ impl CallManager {
         match self.table().get(&k).map(|e| e.phase) {
             None => return Err(CallError::NotFound(call_id.to_string())),
             Some(CallPhase::Ringing) => {}
+            Some(CallPhase::Calling) => {
+                return Err(CallError::Conflict(format!(
+                    "call {call_id} is an outgoing call; use end"
+                )));
+            }
             Some(_) => {
                 return Err(CallError::Conflict(format!(
                     "call {call_id} was already answered; use end"
@@ -420,6 +539,7 @@ impl CallManager {
 
     /// End every call of a session that is going away (logout, delete, reconnect, disconnect).
     pub async fn end_all_for_session(&self, session_id: &str, reason: CallEndReason) {
+        self.mark_closed_if_placing(session_id);
         let entries: Vec<CallEntry> = {
             let mut table = self.table();
             let keys: Vec<CallKey> = table
@@ -458,7 +578,7 @@ impl CallManager {
         recent.insert(k, Instant::now());
     }
 
-    /// Hang up an answered call.
+    /// Hang up an answered call, or stop ringing an outgoing one.
     pub async fn end(&self, session_id: &str, call_id: &str) -> Result<(), CallError> {
         self.ensure_enabled()?;
         let k = key(session_id, call_id);
@@ -492,7 +612,9 @@ impl CallManager {
             .map(|e| CallView {
                 session_id: e.session_id.clone(),
                 call_id: e.info.call_id.clone(),
-                from: e.info.from.clone(),
+                direction: e.direction,
+                from: (!e.info.from.is_empty()).then(|| e.info.from.clone()),
+                to: e.to.clone(),
                 from_phone: e.info.from_phone.clone(),
                 from_name: e.info.from_name.clone(),
                 is_video: e.info.is_video,
@@ -521,7 +643,7 @@ impl CallManager {
             .get(&key(session_id, call_id))
             .ok_or_else(|| CallError::NotFound(call_id.to_string()))?;
         match (&entry.phase, &entry.media) {
-            (CallPhase::Active, Some(media)) => Ok(Arc::clone(media)),
+            (CallPhase::Active | CallPhase::Calling, Some(media)) => Ok(Arc::clone(media)),
             _ => Err(CallError::Conflict(format!(
                 "call {call_id} has not been accepted"
             ))),
@@ -547,7 +669,8 @@ impl CallManager {
                 false
             }
         });
-        if released && binding.media.ended.borrow().is_none() {
+        // A socket closed while an outgoing call still rings gets its grace period on answer.
+        if released && binding.media.is_answered() && binding.media.ended.borrow().is_none() {
             self.spawn_ws_watchdog(key(session_id, call_id), Arc::clone(&binding.media));
         }
     }
@@ -556,8 +679,9 @@ impl CallManager {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let mut conn = media.ws_conn.subscribe();
+            let wait = manager.ws_wait_for(&media);
             let connected = matches!(
-                tokio::time::timeout(manager.ws_wait, conn.wait_for(|c| *c != 0)).await,
+                tokio::time::timeout(wait, conn.wait_for(|c| *c != 0)).await,
                 Ok(Ok(_))
             );
             if connected {
@@ -587,12 +711,15 @@ impl CallManager {
         if let Some(media) = entry.media.as_ref() {
             media.ended.send_replace(Some(reason));
         }
+        let outgoing = entry.direction == CallDirection::Outgoing;
         let duration_ms = entry
             .accepted_at
-            .map(|(started, _)| started.elapsed().as_millis() as u64);
+            .map(|(started, _)| started.elapsed().as_millis() as u64)
+            .or(outgoing.then_some(0));
         info!(
             session_id = %entry.session_id,
             call_id = %entry.info.call_id,
+            direction = entry.direction.as_str(),
             reason = reason.as_str(),
             duration_ms,
             "call ended"
@@ -600,17 +727,23 @@ impl CallManager {
         let mut data = serde_json::json!({
             "session_id": entry.session_id,
             "call_id": entry.info.call_id,
+            "direction": entry.direction.as_str(),
             "reason": reason.as_str(),
             "at": Utc::now().to_rfc3339(),
         });
+        if let Some(to) = entry.to.as_ref() {
+            data["to"] = serde_json::Value::String(to.clone());
+        }
         if let Some(ms) = duration_ms {
             data["duration_ms"] = serde_json::Value::from(ms);
         }
-        if let Err(err) = self
+        let order = self.publish_order.lock().await;
+        let published = self
             .events
             .publish("call.ended", &entry.session_id, data)
-            .await
-        {
+            .await;
+        drop(order);
+        if let Err(err) = published {
             warn!(session_id = %entry.session_id, error = %err, "failed to publish call.ended");
         }
     }

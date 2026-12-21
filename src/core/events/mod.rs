@@ -20,6 +20,7 @@ pub const ALL_EVENT_TYPES: &[&str] = &[
     "group.updated",
     "chat.presence",
     "call.incoming",
+    "call.answered",
     "call.ended",
 ];
 

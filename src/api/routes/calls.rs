@@ -1,10 +1,11 @@
-//! Incoming voice calls: accept / reject / end / list, and the per-call audio WebSocket.
+//! Voice calls: place / accept / reject / end / list, and the per-call audio WebSocket.
 
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use tracing::{debug, info, warn};
 use crate::api::AppState;
 use crate::api::error::ApiError;
 use crate::core::calls::audio::samples_to_pcm_bytes;
-use crate::core::calls::{AcceptedCall, AudioBinding, CallView};
+use crate::core::calls::{AcceptedCall, AudioBinding, CallView, PlacedCall};
 use crate::engines::whatsapp::CallEndReason;
 
 /// Close code sent to a WebSocket that another connection took over.
@@ -35,6 +36,12 @@ pub struct CallActionResponse {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PlaceCallRequest {
+    /// E.164 number as digits, without `+`.
+    pub to: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct ControlMessage {
     #[serde(rename = "type")]
     kind: String,
@@ -50,6 +57,22 @@ pub async fn list_calls(
         enabled: calls.enabled(),
         calls: calls.list(&session_id),
     }))
+}
+
+/// `POST /v1/sessions/{sid}/calls`: ring a phone number from the session's number.
+pub async fn place_call(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(body): Json<PlaceCallRequest>,
+) -> Result<(StatusCode, Json<PlacedCall>), ApiError> {
+    state.sessions.get_session(&session_id).await?;
+    let placed = state
+        .sessions
+        .calls()
+        .place(&session_id, &body.to)
+        .await
+        .map_err(ApiError::from_place_call)?;
+    Ok((StatusCode::CREATED, Json(placed)))
 }
 
 pub async fn accept_call(

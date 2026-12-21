@@ -24,6 +24,24 @@ pub enum EngineError {
     /// The call ended (for example the caller hung up) while the engine was acting on it.
     #[error("call already ended: {}", .0.as_str())]
     CallEnded(CallEndReason),
+    /// The phone number has no WhatsApp account.
+    #[error("not on WhatsApp: {0}")]
+    NotOnWhatsApp(String),
+}
+
+impl EngineError {
+    /// A short name for logs, without the message (which may carry a JID or number).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SessionNotFound(_) => "session_not_found",
+            Self::NotConnected(_) => "not_connected",
+            Self::InvalidRecipient(_) => "invalid_recipient",
+            Self::Media(_) => "media",
+            Self::Protocol(_) => "protocol",
+            Self::CallEnded(_) => "call_ended",
+            Self::NotOnWhatsApp(_) => "not_on_whatsapp",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +217,11 @@ pub enum EngineEvent {
         session_id: String,
         call: IncomingCallInfo,
     },
+    /// An outgoing call was answered and its media is connected.
+    CallAnswered {
+        session_id: String,
+        call_id: String,
+    },
     /// A call the engine reported earlier ended on its own (the caller hung up, gave up,
     /// another device answered, or the media path failed).
     CallEnded {
@@ -234,6 +257,14 @@ pub enum CallEndReason {
     EndedElsewhere,
     /// The session the call belonged to was logged out, deleted, reconnected or disconnected.
     SessionClosed,
+    /// An outgoing call rang out: nobody answered before the relay gave up.
+    NoAnswer,
+    /// An outgoing call reached a callee who is on another call. Reserved: whatsapp-rust 0.8
+    /// reports `busy` per callee device and does not expose how many devices ring, so the relay
+    /// cannot tell a busy callee from one busy companion device and reports `no_answer` instead.
+    Busy,
+    /// An outgoing call could not be set up (offer or media failed before an answer).
+    Failed,
 }
 
 impl CallEndReason {
@@ -246,6 +277,9 @@ impl CallEndReason {
             Self::Error => "error",
             Self::EndedElsewhere => "ended_elsewhere",
             Self::SessionClosed => "session_closed",
+            Self::NoAnswer => "no_answer",
+            Self::Busy => "busy",
+            Self::Failed => "failed",
         }
     }
 }
@@ -581,5 +615,19 @@ pub trait WhatsAppEngine: Send + Sync {
     /// Hang up an answered call. Ending a call the engine no longer knows is not an error.
     async fn end_call(&self, _session_id: &str, _call_id: &str) -> Result<(), EngineError> {
         Ok(())
+    }
+
+    /// Ring `to` (digits of a phone number) with a 1:1 voice call and wire its audio to `audio`.
+    /// Returns the call id. The engine reports `CallAnswered` once the callee picks up and
+    /// `CallEnded` when the call is over. A number without WhatsApp is `NotOnWhatsApp`.
+    async fn place_call(
+        &self,
+        _session_id: &str,
+        _to: &str,
+        _audio: CallAudioPorts,
+    ) -> Result<String, EngineError> {
+        Err(EngineError::Protocol(
+            "calls are not supported by this engine".into(),
+        ))
     }
 }

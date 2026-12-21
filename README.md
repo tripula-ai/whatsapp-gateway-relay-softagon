@@ -93,18 +93,19 @@ Tools exposed: `list_sessions`, `create_session`, `create_pairing_link` (zero-lo
 
 ---
 
-## Incoming Voice Calls (experimental)
+## Voice Calls (experimental)
 
 Off by default. Set `CALLS_ENABLED=true` and the Relay surfaces incoming **1:1 audio calls** to the
-paired number so your backend can answer them with a voice agent. With it off, calls are ignored and
+paired number, and can place outgoing ones, so your backend can hold them with a voice agent. With it off, calls are ignored and
 the phone rings as usual. Media uses whatsapp-rust's `voip` feature (native Opus, so building from
 source needs `cmake`, which the Docker image already has).
 
-1. Subscribe a webhook to `call.incoming` and `call.ended`. `call.incoming` carries
+1. Subscribe a webhook to `call.incoming`, `call.answered` and `call.ended`. `call.incoming` carries
    `{ session_id, call_id, from, from_phone, from_name?, is_video, at }`; `call.ended` carries
-   `{ session_id, call_id, reason, duration_ms?, at }` with `reason` one of `hangup_remote`,
-   `hangup_local`, `rejected`, `missed`, `error`, `ended_elsewhere`, `session_closed` (the session
-   was logged out, deleted, reconnected or disconnected).
+   `{ session_id, call_id, direction, to?, reason, duration_ms?, at }` with `reason` one of
+   `hangup_remote`, `hangup_local`, `rejected`, `missed`, `error`, `ended_elsewhere`,
+   `session_closed` (the session was logged out, deleted, reconnected or disconnected), and for
+   outgoing calls also `no_answer`, `failed` (and the reserved `busy`).
 2. `POST /v1/sessions/{session_id}/calls/{call_id}/accept` answers and returns `audio_ws`.
    `.../reject` declines a ringing call, `.../end` hangs up, and `GET /v1/sessions/{session_id}/calls`
    lists live calls.
@@ -115,7 +116,25 @@ source needs `cmake`, which the Docker image already has).
    queued agent audio (barge-in); the Relay sends `{"type":"ended","reason":...}` before closing.
    A second connection replaces the first.
 
-Group calls and outgoing calls are not supported.
+**Outgoing calls.** `POST /v1/sessions/{session_id}/calls` with `{"to": "5511988887777"}` (E.164
+digits, no `+`) rings exactly that number (no 9th-digit or other variants) and returns
+`201 {call_id, to, direction: "outgoing"}`. Errors: 400 bad number, 404 unknown session, 409 a call
+(in either direction) is already on the session, 422 calls disabled or the number is not on
+WhatsApp, 502 engine error. **Do not retry a failed POST automatically**: a 502 can come after the
+offer already reached WhatsApp, so the callee may be ringing.
+
+Open the audio socket (`/v1/sessions/{sid}/calls/{call_id}/audio`) right after the POST: it stays
+quiet, and agent audio is dropped, until the callee picks up. When they do, the Relay sends
+`call.answered` `{ session_id, call_id, to, at }`; opening the socket only then also works, within
+20 seconds of the answer. Nobody answering for 45 seconds ends the call with `no_answer`; a declined
+call ends with `rejected`; a call the library tears down before an answer for an unknown reason ends
+with `failed`. (`busy` is reserved: WhatsApp reports it per callee device, and a companion without
+voice says it too, so the Relay reports a ring-out as `no_answer`.) `call.ended` of an outgoing call
+carries `"direction": "outgoing"`, `to` and `duration_ms` (0 if never answered). `.../end` stops a
+ringing outgoing call too. While an outgoing call is on (or being placed), incoming calls to the
+number are declined and no `call.incoming` is sent.
+
+Group and video calls are not supported.
 
 ## Hardened Docker Compose
 
