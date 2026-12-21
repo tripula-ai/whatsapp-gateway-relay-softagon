@@ -49,6 +49,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+# whatsapp-rust's voip DTLS (rtc-dtls 0.21) only takes Ed25519, P-256 or RSA keys, and makes its certificate with
+# rcgen's default key; rcgen 0.14.11 changed that default to P-384, and every call then fails before any audio.
+rcgen = { version = "=0.14.10", default-features = false }
 whatsapp-rust = { version = "0.8", default-features = false, features = ["sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native", "signal", "voip"] }
 whisper-rs = { version = "0.16", optional = true }
 
