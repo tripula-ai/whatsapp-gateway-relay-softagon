@@ -1579,6 +1579,28 @@ fn extract_phone_from_jid(jid: &str) -> Option<String> {
     }
 }
 
+/// Message type and text of a shared contact card, or of a list of them.
+fn contact_cards(msg: &wa::Message) -> Option<(&'static str, Option<String>)> {
+    if let Some(contact) = msg.contact_message.as_option() {
+        let card = super::vcard::Card {
+            display_name: contact.display_name.as_deref(),
+            vcard: contact.vcard.as_deref(),
+        };
+        return Some(("contact", super::vcard::card_text(card)));
+    }
+    let list = msg.contacts_array_message.as_option()?;
+    let cards: Vec<super::vcard::Card<'_>> = list
+        .contacts
+        .iter()
+        .map(|c| super::vcard::Card {
+            display_name: c.display_name.as_deref(),
+            vcard: c.vcard.as_deref(),
+        })
+        .collect();
+    let text = super::vcard::cards_text(list.display_name.as_deref(), &cards);
+    Some(("contacts", text))
+}
+
 fn extract_quoted_message(msg: &wa::Message) -> Option<crate::engines::whatsapp::QuotedMessage> {
     let ctx = msg
         .extended_text_message
@@ -1654,12 +1676,8 @@ fn extract_quoted_message(msg: &wa::Message) -> Option<crate::engines::whatsapp:
                     Some("[sticker]".to_string())
                 } else if inner.location_message.as_option().is_some() {
                     Some("[location]".to_string())
-                } else if inner.contact_message.as_option().is_some()
-                    || inner.contacts_array_message.as_option().is_some()
-                {
-                    Some("[contact]".to_string())
                 } else {
-                    None
+                    contact_cards(inner).map(|(_, text)| text.unwrap_or("[contact]".to_string()))
                 }
             })
     });
@@ -1944,7 +1962,7 @@ async fn convert_inbound_message(
         });
     }
 
-    if let Some(contact) = msg.contact_message.as_option() {
+    if let Some((message_type, text_body)) = contact_cards(msg) {
         return Some(InboundMessage {
             external_id,
             chat_jid,
@@ -1956,28 +1974,8 @@ async fn convert_inbound_message(
             is_group,
             is_history_sync,
             quoted,
-            message_type: "contact".to_string(),
-            text_body: contact.display_name.clone(),
-            caption: None,
-            media: None,
-            timestamp,
-        });
-    }
-
-    if let Some(contacts) = msg.contacts_array_message.as_option() {
-        return Some(InboundMessage {
-            external_id,
-            chat_jid,
-            chat_lid,
-            sender_jid,
-            sender_name,
-            sender_phone,
-            from_me,
-            is_group,
-            is_history_sync,
-            quoted,
-            message_type: "contacts".to_string(),
-            text_body: contacts.display_name.clone(),
+            message_type: message_type.to_string(),
+            text_body,
             caption: None,
             media: None,
             timestamp,
@@ -2036,5 +2034,63 @@ fn normalize_logout_reason(raw: &str) -> String {
         "logged_out".to_string()
     } else {
         raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod contact_card_tests {
+    use super::*;
+
+    const VCARD: &str = "BEGIN:VCARD\nVERSION:3.0\nFN:Maria Souza\n\
+        TEL;waid=5511999990000:+55 11 99999-0000\nEND:VCARD";
+
+    fn card() -> wa::message::ContactMessage {
+        let mut card = wa::message::ContactMessage::default();
+        card.display_name = Some("Maria Souza".to_string());
+        card.vcard = Some(VCARD.to_string());
+        card
+    }
+
+    #[test]
+    fn a_card_carries_name_and_phone() {
+        let mut msg = wa::Message::default();
+        msg.contact_message = card().into();
+        assert_eq!(
+            contact_cards(&msg),
+            Some((
+                "contact",
+                Some("Maria Souza · +55 11 99999-0000".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn a_list_of_cards_carries_every_phone() {
+        let mut list = wa::message::ContactsArrayMessage::default();
+        list.display_name = Some("2 contacts".to_string());
+        list.contacts = vec![card(), card()];
+        let mut msg = wa::Message::default();
+        msg.contacts_array_message = list.into();
+        let one = "Maria Souza · +55 11 99999-0000";
+        assert_eq!(
+            contact_cards(&msg),
+            Some(("contacts", Some(format!("{one}; {one}"))))
+        );
+    }
+
+    #[test]
+    fn a_quoted_card_carries_name_and_phone() {
+        let mut quoted = wa::Message::default();
+        quoted.contact_message = card().into();
+        let mut ctx = wa::ContextInfo::default();
+        ctx.quoted_message = quoted.into();
+        let mut reply = wa::message::ExtendedTextMessage::default();
+        reply.context_info = ctx.into();
+        let mut msg = wa::Message::default();
+        msg.extended_text_message = reply.into();
+        assert_eq!(
+            extract_quoted_message(&msg).and_then(|q| q.text).as_deref(),
+            Some("Maria Souza · +55 11 99999-0000")
+        );
     }
 }
