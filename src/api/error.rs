@@ -80,6 +80,7 @@ impl From<SessionError> for ApiError {
             SessionError::RateLimited(m) => Self::TooManyRequests(m),
             SessionError::BadRequest(m) => Self::BadRequest(m),
             SessionError::Conflict(m) => Self::Conflict(m),
+            SessionError::Unsure(m) => Self::ServiceUnavailable(m),
             SessionError::Queue(QueueError::QueueFull(max)) => {
                 Self::TooManyRequests(format!("transcription queue is full (max {max})"))
             }

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::config::AppConfig;
+use crate::core::idempotency;
 use crate::core::pairing::{PairingLinkRecord, PairingLinkStore};
 use crate::core::sessions::{SessionError, SessionManager};
 use crate::core::webhooks::WebhookService;
@@ -186,34 +187,19 @@ impl RelayService {
             None
         };
 
-        if let (Some(k), Some(hash)) = (key, req_hash.as_deref())
-            && let Some(existing) = self.db.get_idempotency_key(k, session_id).await?
-        {
-            if existing.request_hash != hash {
-                return Err(SessionError::Conflict(
-                    "idempotency_key already used with a different request payload".into(),
-                ));
-            }
-            if let Ok(cached) = serde_json::from_str::<MessageRecord>(&existing.response_body) {
-                return Ok(cached);
-            }
+        let sessions = self.sessions.clone();
+        let (sid, to, text) = (session_id.to_string(), to.to_string(), text.to_string());
+        let reply = reply_to_message_id.map(ToString::to_string);
+        let send = async move {
+            sessions
+                .send_text_with_reply(&sid, &to, &text, reply.as_deref())
+                .await
+        };
+
+        match (key, req_hash) {
+            (Some(k), Some(hash)) => idempotency::once(&self.db, k, session_id, &hash, send).await,
+            _ => send.await,
         }
-
-        let record = self
-            .sessions
-            .send_text_with_reply(session_id, to, text, reply_to_message_id)
-            .await?;
-
-        if let (Some(k), Some(hash)) = (key, req_hash.as_deref())
-            && let Ok(json_body) = serde_json::to_string(&record)
-        {
-            let _ = self
-                .db
-                .save_idempotency_key(k, session_id, hash, 201, &json_body)
-                .await;
-        }
-
-        Ok(record)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,90 +267,87 @@ impl RelayService {
             None
         };
 
-        if let (Some(k), Some(hash)) = (key, req_hash.as_deref())
-            && let Some(existing) = self.db.get_idempotency_key(k, session_id).await?
-        {
-            if existing.request_hash != hash {
-                return Err(SessionError::Conflict(
-                    "idempotency_key already used with a different request payload".into(),
-                ));
-            }
-            if let Ok(cached) = serde_json::from_str::<MessageRecord>(&existing.response_body) {
-                return Ok(cached);
-            }
-        }
+        let sessions = self.sessions.clone();
+        let (sid, to) = (session_id.to_string(), to.to_string());
+        let owned = |v: Option<&str>| v.map(ToString::to_string);
+        let (mime_type, filename, caption) = (owned(mime_type), owned(filename), owned(caption));
+        let (data_base64, media_url) = (owned(data_base64), owned(media_url));
+        let reply = owned(reply_to_message_id);
+        let send = async move {
+            let (session_id, to) = (sid.as_str(), to.as_str());
+            let (mime_type, filename, caption) = (
+                mime_type.as_deref(),
+                filename.as_deref(),
+                caption.as_deref(),
+            );
+            let (data_base64, media_url) = (data_base64.as_deref(), media_url.as_deref());
+            let reply_to_message_id = reply.as_deref();
 
-        let (bytes, inferred_mime, inferred_name) = match (media_url, data_base64) {
-            (Some(url), _) if !url.trim().is_empty() => {
-                self.sessions.fetch_media_from_url(url).await?
-            }
-            (_, Some(b64)) if !b64.trim().is_empty() => {
-                use base64::Engine as _;
-                let raw = base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .map_err(|e| {
-                        SessionError::BadRequest(format!("invalid base64 payload: {e}"))
-                    })?;
-                (bytes::Bytes::from(raw), None, None)
-            }
-            _ => {
-                return Err(SessionError::BadRequest(
-                    "either media_url or data_base64 is required".into(),
-                ));
-            }
+            let (bytes, inferred_mime, inferred_name) = match (media_url, data_base64) {
+                (Some(url), _) if !url.trim().is_empty() => {
+                    sessions.fetch_media_from_url(url).await?
+                }
+                (_, Some(b64)) if !b64.trim().is_empty() => {
+                    use base64::Engine as _;
+                    let raw = base64::engine::general_purpose::STANDARD
+                        .decode(b64.trim())
+                        .map_err(|e| {
+                            SessionError::BadRequest(format!("invalid base64 payload: {e}"))
+                        })?;
+                    (bytes::Bytes::from(raw), None, None)
+                }
+                _ => {
+                    return Err(SessionError::BadRequest(
+                        "either media_url or data_base64 is required".into(),
+                    ));
+                }
+            };
+
+            let effective_filename = filename
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or(inferred_name);
+            let effective_mime = mime_type
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or(inferred_mime)
+                .or_else(|| {
+                    effective_filename
+                        .as_deref()
+                        .and_then(|f| mime_guess::from_path(f).first())
+                        .map(|m| m.to_string())
+                })
+                .unwrap_or_else(|| match kind {
+                    crate::engines::whatsapp::MediaKind::Image => "image/jpeg".to_string(),
+                    crate::engines::whatsapp::MediaKind::Video => "video/mp4".to_string(),
+                    crate::engines::whatsapp::MediaKind::Audio => "audio/ogg".to_string(),
+                    crate::engines::whatsapp::MediaKind::Document => {
+                        "application/octet-stream".to_string()
+                    }
+                    crate::engines::whatsapp::MediaKind::Sticker => "image/webp".to_string(),
+                });
+
+            sessions
+                .send_media_with_options(
+                    session_id,
+                    to,
+                    kind,
+                    &effective_mime,
+                    effective_filename.as_deref(),
+                    caption,
+                    bytes,
+                    as_voice_note,
+                    reply_to_message_id,
+                )
+                .await
         };
 
-        let effective_filename = filename
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or(inferred_name);
-        let effective_mime = mime_type
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or(inferred_mime)
-            .or_else(|| {
-                effective_filename
-                    .as_deref()
-                    .and_then(|f| mime_guess::from_path(f).first())
-                    .map(|m| m.to_string())
-            })
-            .unwrap_or_else(|| match kind {
-                crate::engines::whatsapp::MediaKind::Image => "image/jpeg".to_string(),
-                crate::engines::whatsapp::MediaKind::Video => "video/mp4".to_string(),
-                crate::engines::whatsapp::MediaKind::Audio => "audio/ogg".to_string(),
-                crate::engines::whatsapp::MediaKind::Document => {
-                    "application/octet-stream".to_string()
-                }
-                crate::engines::whatsapp::MediaKind::Sticker => "image/webp".to_string(),
-            });
-
-        let record = self
-            .sessions
-            .send_media_with_options(
-                session_id,
-                to,
-                kind,
-                &effective_mime,
-                effective_filename.as_deref(),
-                caption,
-                bytes,
-                as_voice_note,
-                reply_to_message_id,
-            )
-            .await?;
-
-        if let (Some(k), Some(hash)) = (key, req_hash.as_deref())
-            && let Ok(json_body) = serde_json::to_string(&record)
-        {
-            let _ = self
-                .db
-                .save_idempotency_key(k, session_id, hash, 201, &json_body)
-                .await;
+        match (key, req_hash) {
+            (Some(k), Some(hash)) => idempotency::once(&self.db, k, session_id, &hash, send).await,
+            _ => send.await,
         }
-
-        Ok(record)
     }
 
     pub async fn send_reaction(

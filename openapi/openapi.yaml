@@ -1006,7 +1006,11 @@ components:
       name: Idempotency-Key
       in: header
       required: false
-      description: Optional client-generated key to deduplicate outbound sends
+      description: >-
+        Optional client-generated key to deduplicate outbound sends. Concurrent requests with the
+        same key and payload send once and share the answer. A 409 means the key's message already
+        went, with another payload. A 503 means the outcome of the send is not known and nothing
+        more was sent; after 10 minutes a new request may send.
       schema:
         type: string
   responses:
