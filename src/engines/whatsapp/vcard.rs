@@ -194,9 +194,10 @@ fn written_number(value: &str) -> Option<Number> {
         return None;
     }
     let all: String = main.chars().filter(char::is_ascii_digit).collect();
-    let prefixed = main.starts_with("00");
+    // The sign or the `00` may come inside parentheses: `(+47) ...`.
+    let prefixed = all.starts_with("00");
     let digits = if prefixed { all[2..].to_string() } else { all };
-    let international = prefixed || main.starts_with('+');
+    let international = prefixed || main.contains('+');
     let extension = extension.to_string();
     (!digits.is_empty()).then_some(Number {
         digits,
@@ -619,6 +620,21 @@ mod tests {
                 "9999-0000 (WhatsApp: +5511999990000)",
             ),
             ("0000", "5511999990000", "0000 (WhatsApp: +5511999990000)"),
+            (
+                "(+47) 99999-0000",
+                "5547999990000",
+                "(+47) 99999-0000 (WhatsApp: +5547999990000)",
+            ),
+            (
+                "(00 47) 99999-0000",
+                "5547999990000",
+                "(00 47) 99999-0000 (WhatsApp: +5547999990000)",
+            ),
+            (
+                "(+55) 47 99999-0000",
+                "5547999990000",
+                "(+55) 47 99999-0000",
+            ),
             (
                 "+47 99999-0000",
                 "5547999990000",
