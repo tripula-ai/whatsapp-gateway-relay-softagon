@@ -180,17 +180,19 @@ impl MockWhatsAppEngine {
         *self.send_delay.lock().unwrap() = delay;
     }
 
-    /// The next text or media send fails with `error`, after the send delay.
+    /// The next text or media send to start fails with `error`, after the send delay.
     pub fn fail_next_send(&self, error: EngineError) {
         *self.send_failure.lock().unwrap() = Some(error);
     }
 
     async fn pause_send(&self) -> Result<(), EngineError> {
         let delay = *self.send_delay.lock().unwrap();
+        // Taken before the delay, so it belongs to the send that started next.
+        let failure = self.send_failure.lock().unwrap().take();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        match self.send_failure.lock().unwrap().take() {
+        match failure {
             Some(error) => Err(error),
             None => Ok(()),
         }

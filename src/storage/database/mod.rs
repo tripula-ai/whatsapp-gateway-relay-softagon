@@ -30,6 +30,7 @@ pub enum DbError {
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: SqlitePool,
+    live_sends: idempotency::LiveSends,
 }
 
 impl Database {
@@ -64,7 +65,10 @@ impl Database {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            live_sends: Default::default(),
+        })
     }
 
     pub fn pool(&self) -> &SqlitePool {

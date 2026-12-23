@@ -2,9 +2,12 @@
 //!
 //! The key is reserved in a single write before anything is sent; whoever loses waits for that
 //! send's answer. A send that certainly did not leave frees the key. One whose outcome is unknown
-//! (an engine error after dispatch, or a process that died mid-send) is never repeated while its
-//! record is fresh: callers are told the outcome is unknown, and only an identical request made
-//! after [`RESERVATION_TTL`] may send again.
+//! (an engine error after dispatch, or a process that died mid-send) is not repeated while its
+//! record is fresh: callers are told the outcome is unknown, and only a request made after
+//! [`RESERVATION_TTL`] may send again. A send still running in this process is never taken over.
+//!
+//! A conflict (another payload under the key) is answered only once the key's message went:
+//! callers read it as "already sent". Until then another payload gets the unknown outcome.
 
 use std::future::Future;
 use std::time::Duration;
@@ -78,49 +81,60 @@ where
     F: Future<Output = Result<MessageRecord, SessionError>> + Send + 'static,
 {
     let deadline = Instant::now() + WAIT;
-    let token = loop {
-        if let Some(record) = db.get_idempotency_key(key, session_id).await? {
-            if record.request_hash != request_hash {
+    let (token, live) = loop {
+        let record = db.get_idempotency_key(key, session_id).await?;
+        if let Some(sent) = record.as_ref().filter(|r| r.response_status == SENT) {
+            if sent.request_hash != request_hash {
                 return Err(SessionError::Conflict(
                     "idempotency_key already used with a different request payload".into(),
                 ));
             }
-            if record.response_status == SENT {
-                return serde_json::from_str(&record.response_body).map_err(|_| unknown());
+            return serde_json::from_str(&sent.response_body).map_err(|_| unknown());
+        }
+        // A send running here decides by its own payload: its record may be about to change.
+        if let Some(running) = db.live_send_hash(key, session_id) {
+            if running != request_hash || Instant::now() >= deadline {
+                return Err(in_progress());
             }
-            if !older_than(&record, RESERVATION_TTL) {
-                match record.response_status {
-                    IN_FLIGHT if !older_than(&record, WAIT) && Instant::now() < deadline => {
-                        sleep(POLL).await;
-                        continue;
-                    }
-                    IN_FLIGHT => return Err(in_progress()),
-                    // UNKNOWN, or a status this version does not write.
-                    _ => return Err(unknown()),
+            sleep(POLL).await;
+            continue;
+        }
+        if let Some(record) = record.filter(|r| !older_than(r, RESERVATION_TTL)) {
+            match record.response_status {
+                // Running in another process, or left by one that stopped.
+                IN_FLIGHT
+                    if record.request_hash == request_hash
+                        && !older_than(&record, WAIT)
+                        && Instant::now() < deadline =>
+                {
+                    sleep(POLL).await;
+                    continue;
                 }
+                IN_FLIGHT => return Err(in_progress()),
+                // UNKNOWN, or a status this version does not write.
+                _ => return Err(unknown()),
             }
         }
+        // Claimed before reserving, so only one request here can take a record over.
+        let Some(live) = db.claim_live_send(key, session_id, request_hash) else {
+            continue;
+        };
         let expired_before = Utc::now() - RESERVATION_TTL;
         if let Some(token) = db
             .reserve_idempotency_key(key, session_id, request_hash, expired_before)
             .await?
         {
-            break token;
+            break (token, live);
         }
     };
 
-    let (db, key, session_id, hash) = (
-        db.clone(),
-        key.to_string(),
-        session_id.to_string(),
-        request_hash.to_string(),
-    );
+    let (db, key, session_id) = (db.clone(), key.to_string(), session_id.to_string());
     tokio::spawn(async move {
         let result = send.await;
         let recorded = match &result {
             Ok(message) => match serde_json::to_string(message) {
                 Ok(body) => {
-                    db.complete_idempotency_key(&key, &session_id, &hash, &body)
+                    db.complete_idempotency_key(&key, &session_id, &token, &body)
                         .await
                 }
                 Err(e) => Err(e.into()),
@@ -137,6 +151,8 @@ where
             // The reservation stays, so this key is not sent again while it lasts.
             tracing::error!(%error, "could not record the outcome of an idempotent send");
         }
+        // Held until the outcome is recorded.
+        drop(live);
         result
     })
     .await
