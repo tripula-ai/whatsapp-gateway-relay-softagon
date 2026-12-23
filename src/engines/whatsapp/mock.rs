@@ -53,6 +53,8 @@ pub struct MockWhatsAppEngine {
     not_on_whatsapp: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     next_outgoing: Arc<std::sync::atomic::AtomicU64>,
     place_delay: Arc<std::sync::Mutex<std::time::Duration>>,
+    send_delay: Arc<std::sync::Mutex<std::time::Duration>>,
+    send_failure: Arc<std::sync::Mutex<Option<EngineError>>>,
     /// Outgoing calls placed: (session id, number, call id).
     pub placed_calls: Arc<RwLock<Vec<(String, String, String)>>>,
     pub sent_texts: Arc<RwLock<Vec<(String, SendTextParams)>>>,
@@ -171,6 +173,27 @@ impl MockWhatsAppEngine {
     /// Make every later `place_call` take this long after the offer is "sent".
     pub fn set_place_delay(&self, delay: std::time::Duration) {
         *self.place_delay.lock().unwrap() = delay;
+    }
+
+    /// Make every later text or media send take this long, like a slow server ack.
+    pub fn set_send_delay(&self, delay: std::time::Duration) {
+        *self.send_delay.lock().unwrap() = delay;
+    }
+
+    /// The next text or media send fails with `error`, after the send delay.
+    pub fn fail_next_send(&self, error: EngineError) {
+        *self.send_failure.lock().unwrap() = Some(error);
+    }
+
+    async fn pause_send(&self) -> Result<(), EngineError> {
+        let delay = *self.send_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        match self.send_failure.lock().unwrap().take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Calls to this number fail as "not on WhatsApp".
@@ -427,6 +450,7 @@ impl WhatsAppEngine for MockWhatsAppEngine {
         if params.to.trim().is_empty() {
             return Err(EngineError::InvalidRecipient("empty recipient".to_string()));
         }
+        self.pause_send().await?;
         self.sent_texts
             .write()
             .await
@@ -448,6 +472,7 @@ impl WhatsAppEngine for MockWhatsAppEngine {
         if params.to.trim().is_empty() {
             return Err(EngineError::InvalidRecipient("empty recipient".to_string()));
         }
+        self.pause_send().await?;
         self.sent_media
             .write()
             .await

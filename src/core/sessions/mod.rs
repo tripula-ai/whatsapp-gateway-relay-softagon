@@ -36,6 +36,9 @@ pub enum SessionError {
     Conflict(String),
     #[error("engine error: {0}")]
     Engine(#[from] EngineError),
+    /// A send with this idempotency key is running, or ended without telling whether it left.
+    #[error("{0}")]
+    Unsure(String),
     #[error("database error: {0}")]
     Db(#[from] DbError),
     #[error("media storage error: {0}")]
