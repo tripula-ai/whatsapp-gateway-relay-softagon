@@ -197,7 +197,9 @@ impl RelayService {
         };
 
         match (key, req_hash) {
-            (Some(k), Some(hash)) => idempotency::once(&self.db, k, session_id, &hash, send).await,
+            (Some(k), Some(hash)) => {
+                idempotency::once(&self.db, k, session_id, &hash, None, send).await
+            }
             _ => send.await,
         }
     }
@@ -251,21 +253,27 @@ impl RelayService {
             .map(|u| format!("url:{u}"))
             .or_else(|| data_base64.map(|b| format!("b64:{}", b.len())))
             .unwrap_or_default();
-        let req_hash = if key.is_some() {
+        // The request's hash, and the one recorded before the content was compared.
+        let hashes = key.map(|_| {
             use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(
-                format!(
-                    "media:{to}:{}:{source_sig}:{as_voice_note}:{}",
-                    kind.as_str(),
-                    reply_to_message_id.unwrap_or_default()
-                )
-                .as_bytes(),
+            let current = idempotency::media_hash(
+                to,
+                kind,
+                mime_type,
+                filename,
+                caption,
+                media_url,
+                data_base64,
+                as_voice_note,
+                reply_to_message_id,
             );
-            Some(hex::encode(h.finalize()))
-        } else {
-            None
-        };
+            let earlier = format!(
+                "media:{to}:{}:{source_sig}:{as_voice_note}:{}",
+                kind.as_str(),
+                reply_to_message_id.unwrap_or_default()
+            );
+            (current, hex::encode(Sha256::digest(earlier.as_bytes())))
+        });
 
         let sessions = self.sessions.clone();
         let (sid, to) = (session_id.to_string(), to.to_string());
@@ -344,8 +352,10 @@ impl RelayService {
                 .await
         };
 
-        match (key, req_hash) {
-            (Some(k), Some(hash)) => idempotency::once(&self.db, k, session_id, &hash, send).await,
+        match (key, hashes) {
+            (Some(k), Some((hash, earlier))) => {
+                idempotency::once(&self.db, k, session_id, &hash, Some(&earlier), send).await
+            }
             _ => send.await,
         }
     }

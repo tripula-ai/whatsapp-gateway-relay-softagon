@@ -13,10 +13,11 @@ use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep};
 
 use crate::core::sessions::SessionError;
-use crate::engines::whatsapp::EngineError;
+use crate::engines::whatsapp::{EngineError, MediaKind};
 use crate::storage::database::Database;
 use crate::storage::database::idempotency::{IN_FLIGHT, IdempotencyRecord, SENT};
 use crate::storage::database::messages::MessageRecord;
@@ -67,24 +68,56 @@ fn older_than(record: &IdempotencyRecord, age: Duration) -> bool {
         .is_some_and(|elapsed| elapsed >= age)
 }
 
+/// What a media request is compared by: everything the recipient gets, the file's content included.
+#[allow(clippy::too_many_arguments)]
+pub fn media_hash(
+    to: &str,
+    kind: MediaKind,
+    mime_type: Option<&str>,
+    filename: Option<&str>,
+    caption: Option<&str>,
+    media_url: Option<&str>,
+    data_base64: Option<&str>,
+    as_voice_note: bool,
+    reply_to_message_id: Option<&str>,
+) -> String {
+    let data = data_base64.map(|b| hex::encode(Sha256::digest(b.trim().as_bytes())));
+    let payload = serde_json::json!([
+        "media",
+        to,
+        kind.as_str(),
+        mime_type.unwrap_or_default(),
+        filename.unwrap_or_default(),
+        caption.unwrap_or_default(),
+        media_url.unwrap_or_default(),
+        data,
+        as_voice_note,
+        reply_to_message_id.unwrap_or_default(),
+    ]);
+    hex::encode(Sha256::digest(payload.to_string().as_bytes()))
+}
+
 /// Runs `send` for the request that wins `key`; every other request with the same payload gets
-/// the same answer. `send` runs in its own task, so a caller that disconnects cannot cancel it
+/// the same answer. `earlier_hash` is how a previous version recorded this payload: such a
+/// record still counts, so nothing it covers is sent again. `send` runs in its own task, so a caller that disconnects cannot cancel it
 /// between dispatch and record.
 pub async fn once<F>(
     db: &Database,
     key: &str,
     session_id: &str,
     request_hash: &str,
+    earlier_hash: Option<&str>,
     send: F,
 ) -> Result<MessageRecord, SessionError>
 where
     F: Future<Output = Result<MessageRecord, SessionError>> + Send + 'static,
 {
+    let same = |stored: &str| stored == request_hash || Some(stored) == earlier_hash;
     let deadline = Instant::now() + WAIT;
     let (token, live) = loop {
         let record = db.get_idempotency_key(key, session_id).await?;
         if let Some(sent) = record.as_ref().filter(|r| r.response_status == SENT) {
-            if sent.request_hash != request_hash {
+            if !same(&sent.request_hash) {
                 return Err(SessionError::Conflict(
                     "idempotency_key already used with a different request payload".into(),
                 ));
@@ -103,7 +136,7 @@ where
             match record.response_status {
                 // Running in another process, or left by one that stopped.
                 IN_FLIGHT
-                    if record.request_hash == request_hash
+                    if same(&record.request_hash)
                         && !older_than(&record, WAIT)
                         && Instant::now() < deadline =>
                 {

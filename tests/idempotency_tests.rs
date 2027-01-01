@@ -541,3 +541,77 @@ async fn an_outcome_is_recorded_on_its_own_reservation_only() {
     assert_eq!(record.response_status, 504);
     assert_eq!(record.response_body, second);
 }
+
+fn file(bytes: &[u8], caption: &str) -> Value {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    json!({ "to": "15550000002", "media_type": "document", "mime_type": "application/pdf",
+        "filename": "a.pdf", "caption": caption, "data_base64": b64 })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_file_or_caption_under_a_used_key_is_refused() {
+    let (app, session) = connected().await;
+    let (status, sent) = post(&app, &session, "media", "k", &file(b"one", "hi")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let mut renamed = file(b"one", "hi");
+    renamed["filename"] = json!("b.pdf");
+    for other in [file(b"two", "hi"), file(b"one", "yo"), renamed] {
+        let (status, body) = post(&app, &session, "media", "k", &other).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.to_string().contains("different request payload"));
+    }
+    let (status, again) = post(&app, &session, "media", "k", &file(b"one", "hi")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(again, sent);
+    assert_eq!(app.engine.sent_media.read().await.len(), 1);
+}
+
+// A record kept by an earlier version knows only the file's length: it still counts as sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_media_record_from_an_earlier_version_is_not_sent_again() {
+    use sha2::{Digest, Sha256};
+    let (app, session) = connected().await;
+    let body = file(b"one", "hi");
+    let (_, sent) = post(&app, &session, "media", "k", &body).await;
+    let len = body["data_base64"].as_str().unwrap().len();
+    let old = format!("media:15550000002:document:application/pdf:b64:{len}:false:");
+    sqlx::query("UPDATE idempotency_keys SET request_hash = ?1 WHERE key = 'k'")
+        .bind(hex::encode(Sha256::digest(old.as_bytes())))
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    let (status, again) = post(&app, &session, "media", "k", &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{again}");
+    assert_eq!(again, sent);
+    assert_eq!(app.engine.sent_media.read().await.len(), 1);
+}
+
+// The same, for the path the MCP tool takes, whose earlier record left the type out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_media_record_from_an_earlier_version_is_not_sent_again() {
+    use sha2::{Digest, Sha256};
+    let (app, session) = connected().await;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"one");
+    let send = || {
+        app.service.send_media_message(
+            &session,
+            "15550000002",
+            MediaKind::Document,
+            Some("application/pdf"),
+            None,
+            None,
+            Some(&b64),
+            None,
+            Some("k"),
+        )
+    };
+    let sent = send().await.expect("send");
+    let old = format!("media:15550000002:document:b64:{}:false:", b64.len());
+    sqlx::query("UPDATE idempotency_keys SET request_hash = ?1 WHERE key = 'k'")
+        .bind(hex::encode(Sha256::digest(old.as_bytes())))
+        .execute(app.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(send().await.expect("again").id, sent.id);
+    assert_eq!(app.engine.sent_media.read().await.len(), 1);
+}
