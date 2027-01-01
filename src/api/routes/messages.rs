@@ -135,7 +135,9 @@ pub async fn send_text(
     };
 
     let message = match idempotency_key {
-        Some(ref key) => idempotency::once(&state.db, key, &session_id, &req_hash, send).await?,
+        Some(ref key) => {
+            idempotency::once(&state.db, key, &session_id, &req_hash, None, send).await?
+        }
         None => send.await?,
     };
 
@@ -159,7 +161,19 @@ pub async fn send_media(
                 .map(|b| format!("b64:{}", b.len()))
         })
         .unwrap_or_default();
-    let req_hash = hash_request(&format!(
+    let req_hash = idempotency::media_hash(
+        &body.to,
+        body.media_type,
+        body.mime_type.as_deref(),
+        body.filename.as_deref(),
+        body.caption.as_deref(),
+        body.media_url.as_deref(),
+        body.data_base64.as_deref(),
+        body.as_voice_note,
+        body.reply_to_message_id.as_deref(),
+    );
+    // As recorded before the content was compared.
+    let earlier_hash = hash_request(&format!(
         "media:{}:{}:{}:{}:{}:{}",
         body.to,
         body.media_type.as_str(),
@@ -236,7 +250,10 @@ pub async fn send_media(
     };
 
     let message = match idempotency_key {
-        Some(ref key) => idempotency::once(&state.db, key, &session_id, &req_hash, send).await?,
+        Some(ref key) => {
+            let earlier = Some(earlier_hash.as_str());
+            idempotency::once(&state.db, key, &session_id, &req_hash, earlier, send).await?
+        }
         None => send.await?,
     };
 
